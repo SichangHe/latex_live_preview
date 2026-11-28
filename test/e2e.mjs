@@ -9,6 +9,8 @@ import { chromium } from "playwright-core";
 const ROOT = path.resolve(import.meta.dirname, "..");
 const CHROME = process.env.LTXP_CHROME ?? path.join(os.homedir(), ".cache/ms-playwright/chromium-1200/chrome-linux64/chrome");
 const N_CLICKS = 40;
+/** Word prefix to click and search, e.g. `qf` for footnote words in test/footnote. */
+const W = process.env.LTXP_E2E_WORD ?? "q";
 const N_FORWARD = 20;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-e2e-"));
 const sock = path.join(tmp, "nvim.sock");
@@ -97,15 +99,16 @@ const latencyMs = latenciesMs.join(",");
 // inverse search: click on random characters of random words on rendered pages
 let exact = 0, sameLine = 0, tried = 0;
 for (let c = 0; c < N_CLICKS; c++) {
-  const pick = await page.evaluate((seed) => {
+  const pick = await page.evaluate(([seed, W]) => {
     const vis = [...document.querySelectorAll(".page")].filter((p) => {
       const r = p.getBoundingClientRect();
       return r.bottom > 0 && r.top < innerHeight && p.querySelector(".textLayer span");
     });
-    const p = vis[seed % vis.length];
-    const spans = [...p.querySelectorAll(".textLayer span")].filter((s) => /q[a-z]{3,}/.test(s.textContent));
+    const p = vis.find((v) => [...v.querySelectorAll(".textLayer span")].some((s) => new RegExp(`${W}[a-z]{3,}`).test(s.textContent))) ?? vis[seed % vis.length];
+    const spans = [...p.querySelectorAll(".textLayer span")].filter((s) => new RegExp(`${W}[a-z]{3,}`).test(s.textContent));
+    if (!spans.length) return null;
     const s = spans[(seed * 7919) % spans.length];
-    const words = [...s.textContent.matchAll(/q[a-z]{3,}/g)];
+    const words = [...s.textContent.matchAll(new RegExp(`${W}[a-z]{3,}`, "g"))];
     const m = words[(seed * 31) % words.length];
     const k = 1 + (seed % (m[0].length - 1));
     const r = document.createRange();
@@ -114,7 +117,7 @@ for (let c = 0; c < N_CLICKS; c++) {
     const rect = r.getBoundingClientRect();
     if (rect.top < 0 || rect.bottom > innerHeight) return null;
     return { word: m[0], k, x: rect.left + 1, y: rect.top + rect.height / 2 };
-  }, c * 104729 + 17);
+  }, [c * 104729 + 17, W]);
   if (!pick) continue;
   const want = wordPos(pick.word);
   if (!want) continue;
@@ -137,7 +140,7 @@ for (let c = 0; c < N_CLICKS; c++) {
 let fwdExact = 0, fwdTried = 0;
 for (let c = 0; c < N_FORWARD; c++) {
   const li = Math.floor(((c + 1) / (N_FORWARD + 1)) * lines.length * 0.8) + 3;
-  const m = /(?<![a-z\\])q[a-z]{4,}/.exec(lines[li].slice(5));
+  const m = new RegExp(`(?<![a-z\\\\])${W}[a-z]{3,}`).exec(lines[li].slice(5));
   if (!m) continue;
   const col = 5 + m.index + 2;
   fwdTried++;

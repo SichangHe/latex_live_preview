@@ -165,7 +165,9 @@ function edit(line, newLineText) {
 await compare("initial");
 const lines = text.split("\n");
 const bodyStart = lines.findIndex((l) => l.includes("\\begin{document}"));
-const prose = lines.map((l, i) => i).filter((i) => i > bodyStart && /^[A-Za-z][^%]{40,}$/.test(lines[i]));
+/** `LTXP_TEST_EDIT=REGEX` restricts edits to lines matching it (e.g. footnote lines). */
+const only = process.env.LTXP_TEST_EDIT ? new RegExp(process.env.LTXP_TEST_EDIT) : /./;
+const prose = lines.map((l, i) => i).filter((i) => i > bodyStart && /^[A-Za-z][^%]{40,}$/.test(lines[i]) && only.test(lines[i]));
 if (prose.length < 2) fail("no prose lines to edit");
 else {
   const a = prose[Math.floor(prose.length / 2)];
