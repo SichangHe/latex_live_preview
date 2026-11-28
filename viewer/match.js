@@ -1,26 +1,14 @@
-/** Locates a clicked spot of rendered text inside LaTeX source (and back) by matching the
- * letters around it; shared by the server and the browser viewer. See docs/sync.md. */
+/** Matches the letters around a spot in rendered text; mirrors `ltxp/src/sync.rs`. See
+ * docs/sync.md. */
 
-/** Letters and digits of `text`, lowercased and with ligatures/accents decomposed, plus each
- * kept char's index in `text`. With `tex`, control-sequence names and comments are skipped. */
-export function letters(text, tex) {
+/** Letters and digits of rendered `text`, lowercased and with ligatures/accents decomposed,
+ * plus each kept char's index in `text`. The server's `letters` in `ltxp/src/sync.rs` also
+ * reads LaTeX source. */
+export function letters(text) {
   const chars = [];
   const idx = [];
   for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (tex && c === "%") {
-      const nl = text.indexOf("\n", i);
-      if (nl < 0) break;
-      i = nl;
-      continue;
-    }
-    if (tex && c === "\\") {
-      let j = i + 1;
-      while (j < text.length && /[A-Za-z@]/.test(text[j])) j++;
-      i = j === i + 1 ? i + 1 : j - 1;
-      continue;
-    }
-    for (const d of c.normalize("NFKD").toLowerCase()) {
+    for (const d of text[i].normalize("NFKD").toLowerCase()) {
       if (/[\p{L}\p{N}]/u.test(d)) {
         chars.push(d);
         idx.push(i);

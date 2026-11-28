@@ -618,11 +618,17 @@ impl Server {
         );
         self.reveal_seq += 1;
         let (seq, tx) = (self.reveal_seq, self.tx.clone());
-        std::thread::spawn(move || {
-            if let Some(mut v) = sync::forward(&pdf, &file, line, col, &text) {
+        std::thread::spawn(move || match sync::forward(&pdf, &file, line, col, &text) {
+            Some(mut v) => {
                 v["type"] = "reveal".into();
                 let _ = tx.send(Msg::Reveal(seq, v));
             }
+            None => log(&format!(
+                "no SyncTeX position for {}:{} in {}",
+                file.display(),
+                line + 1,
+                pdf.display()
+            )),
         });
     }
 
@@ -824,10 +830,36 @@ fn find_main(file: &Path, text: &str) -> Option<PathBuf> {
         let p = file.parent()?.join(root.trim());
         return Some(std::fs::canonicalize(&p).unwrap_or(p));
     }
-    if has_documentclass(text) {
+    if has_documentclass(text) || inputs_documentclass(file, text) {
         return Some(file.to_path_buf());
     }
     find_includer(file)
+}
+
+/// Whether `text` (of `file`) `\\input`s or `\\include`s a file with `\\documentclass`: a
+/// wrapper main file, e.g. one that sets macros and then inputs the real paper.
+fn inputs_documentclass(file: &Path, text: &str) -> bool {
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    text.lines()
+        .map(|l| l.split('%').next().unwrap_or(""))
+        .flat_map(|l| {
+            l.split("\\input{")
+                .skip(1)
+                .chain(l.split("\\include{").skip(1))
+        })
+        .filter_map(|rest| rest.split('}').next())
+        .filter(|name| !name.contains('\\'))
+        .any(|name| {
+            let p = dir.join(name);
+            let p = if p.extension().is_some() {
+                p
+            } else {
+                p.with_extension("tex")
+            };
+            std::fs::read_to_string(p).is_ok_and(|t| has_documentclass(&t))
+        })
 }
 
 fn has_documentclass(text: &str) -> bool {

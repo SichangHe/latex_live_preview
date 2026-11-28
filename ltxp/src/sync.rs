@@ -9,29 +9,61 @@ const WINDOW_LINES: usize = 6;
 const CONTEXT_CHARS: usize = 40;
 /// Below this fraction of context letters matched near the SyncTeX line, search the file.
 const MIN_FIT: f64 = 0.8;
+/// Fewest matching letters to trust a match; weaker matches are chance (`viewer/match.js`).
+pub const MIN_MATCH: usize = 12;
+/// A match elsewhere in the file must cover at least this fraction of the context letters,
+/// since SyncTeX's line is wrong there and nearby repeated phrases would otherwise win.
+const MIN_FAR_FIT: f64 = 0.5;
+
+/// Commands whose braced argument is not printed as text (keys, labels, paths, environment
+/// names). Commands named `*cite*` or `*ref` are treated the same.
+const HIDDEN_ARG: [&str; 15] = [
+    "label",
+    "begin",
+    "end",
+    "includegraphics",
+    "input",
+    "include",
+    "bibliography",
+    "bibliographystyle",
+    "usepackage",
+    "documentclass",
+    "href",
+    "hspace",
+    "vspace",
+    "setlength",
+    "addtolength",
+];
 
 /// Letters and digits of `text`, lowercased and decomposed, with each one's byte offset.
-/// With `tex`, control-sequence names and comments are skipped.
+/// With `tex`, comments, control-sequence names and arguments that are not printed (see
+/// `HIDDEN_ARG`) are skipped, so the letters resemble the typeset text.
 pub fn letters(text: &str, tex: bool) -> (Vec<char>, Vec<usize>) {
     let (mut chars, mut idx) = (Vec::new(), Vec::new());
-    let mut it = text.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let mut k = 0;
+    while k < cs.len() {
+        let (i, c) = cs[k];
+        k += 1;
         if tex && c == '%' {
-            if !it.by_ref().any(|(_, c)| c == '\n') {
-                break;
+            while k < cs.len() && cs[k].1 != '\n' {
+                k += 1;
             }
             continue;
         }
         if tex && c == '\\' {
-            let mut named = false;
-            while it
-                .next_if(|(_, c)| c.is_ascii_alphabetic() || *c == '@')
-                .is_some()
-            {
-                named = true;
+            let start = k;
+            while k < cs.len() && (cs[k].1.is_ascii_alphabetic() || cs[k].1 == '@') {
+                k += 1;
             }
-            if !named {
-                it.next();
+            if k == start {
+                k += 1;
+                continue;
+            }
+            let name: String = cs[start..k].iter().map(|(_, c)| c).collect();
+            let name = name.trim_end_matches('*');
+            if HIDDEN_ARG.contains(&name) || name.contains("cite") || name.ends_with("ref") {
+                k = skip_args(&cs, k);
             }
             continue;
         }
@@ -45,6 +77,48 @@ pub fn letters(text: &str, tex: bool) -> (Vec<char>, Vec<usize>) {
         }
     }
     (chars, idx)
+}
+
+/// Index after a command's `*`, optional `[...]` arguments and first `{...}` argument at `k`.
+fn skip_args(cs: &[(usize, char)], mut k: usize) -> usize {
+    let skip_space = |mut k: usize| {
+        while k < cs.len() && cs[k].1.is_whitespace() {
+            k += 1;
+        }
+        k
+    };
+    k = skip_space(k);
+    if cs.get(k).is_some_and(|c| c.1 == '*') {
+        k = skip_space(k + 1);
+    }
+    while cs.get(k).is_some_and(|c| c.1 == '[') {
+        k = skip_group(cs, k, '[', ']');
+        k = skip_space(k);
+    }
+    if cs.get(k).is_some_and(|c| c.1 == '{') {
+        k = skip_group(cs, k, '{', '}');
+    }
+    k
+}
+
+/// Index after the balanced group opening at `k`.
+fn skip_group(cs: &[(usize, char)], mut k: usize, open: char, close: char) -> usize {
+    let mut depth = 0;
+    while k < cs.len() {
+        match cs[k].1 {
+            '\\' => k += 1,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    k
 }
 
 /// Position in `hay` best fitting `before`|`after`, scored by matched suffix of `before` plus
@@ -173,15 +247,17 @@ pub fn inverse(
         .get(line + WINDOW_LINES + 1)
         .copied()
         .unwrap_or(text.len());
+    let want = c.before.len() + c.after.len();
+    let need = MIN_MATCH.min(want).max(1);
     let mut m = near(starts[line.saturating_sub(WINDOW_LINES)], hi);
-    if (m.0 as f64) < MIN_FIT * (c.before.len() + c.after.len()) as f64 {
+    if (m.0 as f64) < MIN_FIT * want as f64 {
         let all = near(0, text.len());
-        if all.0 > m.0 {
+        if all.0 > m.0 && all.0 as f64 >= MIN_FAR_FIT * want as f64 && all.0 >= need {
             m = all;
         }
     }
     match m {
-        (score, Some(off)) if score > 0 => {
+        (score, Some(off)) if score >= need => {
             let (l, col) = byte2pos(&text, &starts, off);
             Some((file, l, col))
         }
@@ -189,8 +265,9 @@ pub fn inverse(
     }
 }
 
-/// Source position to a PDF box plus the source letters around it, which the viewer matches
-/// against the page text for the exact spot.
+/// Source position to the PDF boxes SyncTeX gives for it, plus the source letters around it.
+/// The viewer searches the boxes' pages (then all pages) for those letters, since SyncTeX can
+/// point to the wrong lines or page.
 pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -> Option<Value> {
     let recs = synctex(&[
         "view",
@@ -199,12 +276,21 @@ pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -
         "-o",
         &pdf.display().to_string(),
     ]);
-    let rec = recs.first()?;
-    let num = |k: &str| {
-        field(rec, k)
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.0)
-    };
+    let records: Vec<Value> = recs
+        .iter()
+        .map(|rec| {
+            let num = |k: &str| {
+                field(rec, k)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            json!({
+                "page": num("Page"),
+                "box": { "x": num("h"), "y": num("v") - num("H"), "w": num("W"), "h": num("H") },
+            })
+        })
+        .collect();
+    let first = records.first()?.clone();
     let starts = line_starts(text);
     let off = pos2byte(text, &starts, line, col16);
     let lo = text.floor_char_boundary(off.saturating_sub(4 * CONTEXT_CHARS));
@@ -224,8 +310,9 @@ pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -
         .take(CONTEXT_CHARS)
         .collect();
     Some(json!({
-        "page": num("Page"),
-        "box": { "x": num("h"), "y": num("v") - num("H"), "w": num("W"), "h": num("H") },
+        "page": first["page"],
+        "box": first["box"],
+        "records": records,
         "before": before,
         "after": after,
     }))

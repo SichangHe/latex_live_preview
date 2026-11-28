@@ -8,10 +8,10 @@ import { chromium } from "playwright-core";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const CHROME = process.env.LTXP_CHROME ?? path.join(os.homedir(), ".cache/ms-playwright/chromium-1200/chrome-linux64/chrome");
-const N_CLICKS = 40;
+const N_CLICKS = Number(process.env.LTXP_E2E_CLICKS ?? 40);
 /** Word prefix to click and search, e.g. `qf` for footnote words in test/footnote. */
 const W = process.env.LTXP_E2E_WORD ?? "q";
-const N_FORWARD = 20;
+const N_FORWARD = Number(process.env.LTXP_E2E_FORWARD ?? 20);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-e2e-"));
 const sock = path.join(tmp, "nvim.sock");
 let texFile = process.argv[2];
@@ -56,9 +56,40 @@ keys(":LtxpPreview<CR>");
 const url = await waitFor(() => lua("vim.g.ltxp_url"), 20000, "viewer url");
 const browser = await chromium.launch({ executablePath: CHROME });
 const page = await browser.newPage({ viewport: { width: 1000, height: 1200 } });
+if (process.env.LTXP_E2E_DEBUG) {
+  page.on("pageerror", (e) => console.log("PAGEERROR", e.message));
+  page.on("console", (m) => m.type() === "error" || m.type() === "warning" ? console.log("CONSOLE", m.text()) : null);
+}
 await page.goto(url);
 await page.waitForFunction(() => document.getElementById("status").textContent.includes("done"), null, { timeout: 60000 });
 const lines = fs.readFileSync(texFile, "utf8").split("\n");
+
+/** Words to click and search: `W`-prefixed made-up words, or with `LTXP_E2E_UNIQUE=1` (real
+ * papers) lowercase words of 6+ letters occurring once in all `.tex` files under
+ * `LTXP_E2E_ROOT` (default: the file's folder) and once in the PDF. */
+let WORD = `${W}[a-z]{3,}`;
+if (process.env.LTXP_E2E_UNIQUE) {
+  const count = (text, m = new Map()) => {
+    for (const w of text.match(/(?<![A-Za-z])[a-z]{6,}(?![A-Za-z])/g) ?? []) m.set(w, (m.get(w) ?? 0) + 1);
+    return m;
+  };
+  const root = process.env.LTXP_E2E_ROOT ?? path.dirname(texFile);
+  const src = new Map();
+  for (const f of fs.readdirSync(root, { recursive: true })) if (String(f).endsWith(".tex")) count(fs.readFileSync(path.join(root, String(f)), "utf8"), src);
+  const pdfUrl = await page.evaluate(async () => {
+    const r = await fetch("/events");
+    const reader = r.body.getReader();
+    let t = "";
+    while (!/"kind":"done"/.test(t)) t += new TextDecoder().decode((await reader.read()).value);
+    reader.cancel();
+    return JSON.parse(t.split("\n").filter((l) => l.includes('"kind":"done"')).at(-1).slice(6)).url;
+  });
+  const pdf = Buffer.from(await page.evaluate(async (u) => [...new Uint8Array(await (await fetch(u)).arrayBuffer())], pdfUrl));
+  const inPdf = count(execFileSync("pdftotext", ["-", "-"], { input: pdf }).toString());
+  const uniq = [...src].filter(([w, n]) => n === 1 && inPdf.get(w) === 1).map(([w]) => w);
+  WORD = `(?:${uniq.join("|")})`;
+}
+const WORD_RE = `(?<![A-Za-z])${WORD}(?![A-Za-z])`;
 
 /** Source position of q-word `w` (0-based line, col), or null if not unique. */
 function wordPos(w) {
@@ -79,7 +110,7 @@ for (let last = "", same = 0; same < 15; await sleep(200)) {
   same = s === last ? same + 1 : 0;
   last = s;
 }
-const editLine = lines.findIndex((l, i) => i > lines.length * 0.6 && /^q[a-z]+ /.test(l));
+const editLine = lines.findIndex((l, i) => i > lines.length * 0.6 && /^[a-z]{3,} [a-z]/.test(l));
 lua(`vim.api.nvim_win_set_cursor(0, {${editLine + 1}, 0})`);
 await page.waitForFunction(() => document.querySelector(".marker"), null, { timeout: 10000 }).catch(() => fail("forward reveal before edit"));
 keys("Izz");
@@ -99,16 +130,19 @@ const latencyMs = latenciesMs.join(",");
 // inverse search: click on random characters of random words on rendered pages
 let exact = 0, sameLine = 0, tried = 0;
 for (let c = 0; c < N_CLICKS; c++) {
-  const pick = await page.evaluate(([seed, W]) => {
+  const pick = await page.evaluate(([seed, WORD_RE]) => {
     const vis = [...document.querySelectorAll(".page")].filter((p) => {
       const r = p.getBoundingClientRect();
       return r.bottom > 0 && r.top < innerHeight && p.querySelector(".textLayer span");
     });
-    const p = vis.find((v) => [...v.querySelectorAll(".textLayer span")].some((s) => new RegExp(`${W}[a-z]{3,}`).test(s.textContent))) ?? vis[seed % vis.length];
-    const spans = [...p.querySelectorAll(".textLayer span")].filter((s) => new RegExp(`${W}[a-z]{3,}`).test(s.textContent));
+    const has = (v) => [...v.querySelectorAll(".textLayer span")].filter((s) => new RegExp(WORD_RE).test(s.textContent));
+    const withWords = vis.filter((v) => has(v).length);
+    if (!withWords.length) return null;
+    const p = withWords[seed % withWords.length];
+    const spans = has(p);
     if (!spans.length) return null;
     const s = spans[(seed * 7919) % spans.length];
-    const words = [...s.textContent.matchAll(new RegExp(`${W}[a-z]{3,}`, "g"))];
+    const words = [...s.textContent.matchAll(new RegExp(WORD_RE, "g"))];
     const m = words[(seed * 31) % words.length];
     const k = 1 + (seed % (m[0].length - 1));
     const r = document.createRange();
@@ -117,7 +151,7 @@ for (let c = 0; c < N_CLICKS; c++) {
     const rect = r.getBoundingClientRect();
     if (rect.top < 0 || rect.bottom > innerHeight) return null;
     return { word: m[0], k, x: rect.left + 1, y: rect.top + rect.height / 2 };
-  }, [c * 104729 + 17, W]);
+  }, [c * 104729 + 17, WORD_RE]);
   if (!pick) continue;
   const want = wordPos(pick.word);
   if (!want) continue;
@@ -137,21 +171,27 @@ for (let c = 0; c < N_CLICKS; c++) {
 }
 
 // forward search: put the editor cursor on a word character, check the caret marker lands on it
-let fwdExact = 0, fwdTried = 0;
-for (let c = 0; c < N_FORWARD; c++) {
-  const li = Math.floor(((c + 1) / (N_FORWARD + 1)) * lines.length * 0.8) + 3;
-  const m = new RegExp(`(?<![a-z\\\\])${W}[a-z]{3,}`).exec(lines[li].slice(5));
-  if (!m) continue;
-  const col = 5 + m.index + 2;
+// A caret must be exactly on the character; a box (no confident match) is allowed but counted.
+let fwdExact = 0, fwdTried = 0, fwdBox = 0;
+await sleep(2000); // let reveals from the typing above land
+const fwdCands = lines.flatMap((l, i) => (i < 3 || l.trimStart().startsWith("%") ? [] : [...l.matchAll(new RegExp(`(?<![A-Za-z\\\\{])${WORD}(?![A-Za-z])`, "g"))].map((m) => ({ li: i, m }))));
+// Distinct positions only: moving the cursor to where it already is sends no event.
+const fwdPicks = [...new Set([...Array(N_FORWARD).keys()].map((c) => Math.floor(((c + 0.5) / N_FORWARD) * fwdCands.length)))].filter((i) => i < fwdCands.length);
+for (const pickIdx of fwdPicks) {
+  const { li, m } = fwdCands[pickIdx];
+  const col = m.index + 2;
   fwdTried++;
+  await sleep(300); // let a reveal still in flight land before clearing
   await page.evaluate(() => document.querySelectorAll(".marker").forEach((x) => x.remove()));
   lua(`vim.api.nvim_win_set_cursor(0, {${li + 1}, ${col}})`);
+  const tFwd = Date.now();
   const ok = await page.waitForFunction((w) => {
+    if (document.querySelector(".marker.box")) return "box";
     const mk = document.querySelector(".marker.caret");
     if (!mk) return null;
     const mr = mk.getBoundingClientRect();
     for (const s of mk.parentElement.querySelectorAll(".textLayer span")) {
-      const i = s.textContent.indexOf(w);
+      const i = s.textContent.search(new RegExp(`(?<![A-Za-z])${w}(?![A-Za-z])`));
       if (i < 0) continue;
       const r = document.createRange();
       r.setStart(s.firstChild, i + 2);
@@ -160,12 +200,13 @@ for (let c = 0; c < N_FORWARD; c++) {
       return Math.abs(cr.left - mr.left) < 2 && Math.abs(cr.top - mr.top) < 4 ? "ok" : `off by ${(mr.left - cr.left).toFixed(1)},${(mr.top - cr.top).toFixed(1)}`;
     }
     return "word not on marker page";
-  }, m[0], { timeout: 5000 }).then((h) => h.jsonValue()).catch(() => "no marker");
+  }, m[0], { timeout: Number(process.env.LTXP_E2E_FWD_MS ?? 5000) }).then((h) => h.jsonValue()).catch(() => "no marker");
   if (ok === "ok") fwdExact++;
-  else fail(`forward ${m[0]}[2] line ${li + 1}: ${ok}`);
+  else if (ok === "box") fwdBox++;
+  else fail(`forward ${m[0]}[2] line ${li + 1}: ${ok} after ${Date.now() - tFwd} ms`);
 }
 
-console.log(`typing latency ${latencyMs} ms; inverse exact ${exact}/${tried} (same line only ${sameLine}); forward exact ${fwdExact}/${fwdTried}`);
+console.log(`typing latency ${latencyMs} ms; inverse exact ${exact}/${tried} (same line only ${sameLine}); forward exact ${fwdExact}/${fwdTried} (box only ${fwdBox})`);
 await browser.close();
 keys("<Esc>:qa!<CR>");
 await sleep(500);

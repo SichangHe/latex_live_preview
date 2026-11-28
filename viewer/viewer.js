@@ -91,6 +91,8 @@ async function renderPage(i) {
   await new pdfjs.TextLayer({ textContentSource: await page.getTextContent(), container: text, viewport: vp }).render();
   Object.assign(p.el.style, { width: `${vp.width}px`, height: `${vp.height}px` });
   p.el.replaceChildren(canvas, text);
+  // Redrawing removed the marker; place it again, since the text may have moved.
+  if (lastReveal && markerPage === i) reveal(lastReveal, false);
   p.shownVer = ver;
   p.gen = src.gen;
   p.url = src.url;
@@ -165,31 +167,86 @@ function onClick(ev) {
   });
 }
 
-/** Scrolls to and marks the exact character matching the source context. */
-async function reveal({ page, box, before, after }) {
-  const p = pages[page];
+/** Fewest matching letters to trust a match; weaker matches are chance (`ltxp/src/sync.rs`). */
+const MIN_MATCH = 12;
+/** page key (`url#page`) -> promise of that page's `letters`, from pdf.js text content */
+const pageLettersCache = new Map();
+
+function pageLetters(i) {
+  const src = sourceFor(i);
+  if (!src) return Promise.resolve(null);
+  const key = `${src.url}#${i}`;
+  if (!pageLettersCache.has(key)) {
+    if (pageLettersCache.size > 2000) pageLettersCache.clear();
+    const text = src.doc.getPage(i).then((pg) => pg.getTextContent()).then((tc) => letters(tc.items.map((it) => it.str ?? "").join("")));
+    pageLettersCache.set(key, text.catch(() => null));
+  }
+  return pageLettersCache.get(key);
+}
+
+/** Best `{page, score}` for `before`|`after` among `list`; ties go to pages nearer `hint`s. */
+async function bestPage(list, before, after, hints) {
+  const dist = (i) => Math.min(...hints.map((h) => Math.abs(h - i)));
+  let best = { page: null, score: -1 };
+  for (const i of list) {
+    const lt = await pageLetters(i);
+    if (!lt) continue;
+    const { score } = bestSplit(lt.str, before, after, 0);
+    if (score > best.score || (score === best.score && dist(i) < dist(best.page))) best = { page: i, score };
+  }
+  return best;
+}
+
+let revealSeq = 0;
+/** Last reveal request and the page its marker is on, to restore the marker after redraws. */
+let lastReveal = null;
+let markerPage = null;
+/** Marks the exact character matching the source context. SyncTeX's `records` only hint where:
+ * they can be off by lines or pages, so their pages and neighbors are searched first, then
+ * all pages. Without a confident match, highlights SyncTeX's first box instead of guessing. */
+async function reveal(msg, scroll = true) {
+  const { page, box, records, before, after } = msg;
+  const seq = ++revealSeq;
+  lastReveal = msg;
+  const recs = records?.length ? records : [{ page, box }];
+  const nPages = pages.length - 1;
+  const need = Math.min(MIN_MATCH, before.length + after.length);
+  const hints = recs.map((r) => r.page);
+  const near = [...new Set(hints.flatMap((h) => [h, h - 1, h + 1]))].filter((i) => i >= 1 && i <= nPages);
+  let best = need ? await bestPage(near, before, after, hints) : { score: -1 };
+  if (best.score < need && need) {
+    const rest = [...Array(nPages).keys()].map((i) => i + 1).filter((i) => !near.includes(i));
+    const far = await bestPage(rest, before, after, hints);
+    if (far.score > best.score) best = far;
+  }
+  if (seq !== revealSeq) return;
+  const target = best.score >= need && need ? best.page : recs[0].page;
+  const p = pages[target];
   if (!p) return;
-  const z = () => p.zoom ?? zoom();
-  const boxPx = () => ({ left: box.x * z(), top: box.y * z(), width: box.w * z(), height: Math.max(box.h, 8) * z() });
-  const r = p.el.getBoundingClientRect();
-  const b = boxPx();
-  if (r.top + b.top < 0 || r.top + b.top + b.height > innerHeight) scrollBy({ top: r.top + b.top - innerHeight / 3 });
-  visible.add(page);
+  const rec = recs.find((r) => r.page === target);
+  if (scroll && !p.el.querySelector(".textLayer")) p.el.scrollIntoView({ block: "start" });
+  visible.add(target);
   await renderVisible();
-  for (const m of p.el.querySelectorAll(".marker")) m.remove();
+  if (seq !== revealSeq) return;
+  for (const m of document.querySelectorAll(".marker")) m.remove();
+  const z = p.zoom ?? zoom();
+  const pr = p.el.getBoundingClientRect();
   const marker = document.createElement("div");
   const { spans, starts, text } = pageText(p.el);
   const lt = letters(text);
-  const pr = p.el.getBoundingClientRect();
-  const near = spans.findIndex((s) => {
-    const sr = s.getBoundingClientRect();
-    return sr.bottom - pr.top >= b.top && sr.top - pr.top <= b.top + b.height;
-  });
-  const prefer = near < 0 ? 0 : Math.max(0, lt.idx.findIndex((x) => x >= starts[near]));
-  const m = (before || after) && lt.str ? bestSplit(lt.str, before, after, prefer) : { score: 0 };
-  if (m.score > 0) {
+  let prefer = 0;
+  if (rec) {
+    const top = rec.box.y * z;
+    const k = spans.findIndex((sp) => {
+      const sr = sp.getBoundingClientRect();
+      return sr.bottom - pr.top >= top && sr.top - pr.top <= top + Math.max(rec.box.h, 8) * z;
+    });
+    if (k >= 0) prefer = Math.max(0, lt.idx.findIndex((x) => x >= starts[k]));
+  }
+  const m = need && lt.str ? bestSplit(lt.str, before, after, prefer) : { score: -1 };
+  if (m.score >= need && need) {
     const g = m.pos < lt.idx.length ? lt.idx[m.pos] : text.length;
-    const k = starts.findLastIndex((s) => s <= g);
+    const k = starts.findLastIndex((st) => st <= g);
     const range = document.createRange();
     const tn = spans[k].firstChild;
     range.setStart(tn, Math.min(g - starts[k], tn.length));
@@ -197,10 +254,15 @@ async function reveal({ page, box, before, after }) {
     marker.className = "marker caret";
     Object.assign(marker.style, { left: `${cr.left - pr.left}px`, top: `${cr.top - pr.top}px`, height: `${cr.height}px` });
   } else {
+    const b = recs[0].box;
     marker.className = "marker box";
-    Object.assign(marker.style, Object.fromEntries(Object.entries(boxPx()).map(([k, v]) => [k, `${v}px`])));
+    const px = { left: b.x * z, top: b.y * z, width: b.w * z, height: Math.max(b.h, 8) * z };
+    Object.assign(marker.style, Object.fromEntries(Object.entries(px).map(([k, v]) => [k, `${v}px`])));
   }
   p.el.append(marker);
+  markerPage = target;
+  const mr = marker.getBoundingClientRect();
+  if (scroll && (mr.top < 0 || mr.bottom > innerHeight)) scrollBy({ top: mr.top - innerHeight / 3 });
 }
 
 /** Shows the last finished run's LaTeX errors above the pages; hidden when there are none. */

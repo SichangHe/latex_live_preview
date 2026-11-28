@@ -26,3 +26,11 @@ limits
 - text without letters (pure symbols, figures) maps to the SyncTeX line start
 - math: rendered glyphs rarely match source letters; falls back to the line
 - uses the PDF that was clicked; if its dir was GC'd, the latest done PDF
+
+confidence (since v0.0.9)
+- a match needs ≥ `MIN_MATCH` (12) agreeing letters; weaker matches were chance hits on common words and made the marker jump around
+- forward: SyncTeX's records (often many, scattered, sometimes on the wrong page) only order the search: their pages ±1 first, then all pages; pdf.js text per page is cached
+    - no confident match: highlight SyncTeX's first box instead of guessing
+- source letters skip arguments that are not printed: `\cite`/`\ref`-like keys, `\label`, `\begin`/`\end`, paths
+- a marker is placed again after its page redraws (edits trigger redraws)
+- tests: `LTXP_E2E_UNIQUE=1 LTXP_E2E_ROOT=DIR node test/e2e.mjs FILE` runs click/cursor checks on a real paper, using words unique in its source and PDF

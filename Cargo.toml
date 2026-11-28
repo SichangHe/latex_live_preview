@@ -4,7 +4,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-version = "0.0.8"
+version = "0.0.9"
 license = "UPL-1.0"
 
 [profile.release]
