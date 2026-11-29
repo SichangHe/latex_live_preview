@@ -206,6 +206,81 @@ for (const pickIdx of fwdPicks) {
   else fail(`forward ${m[0]}[2] line ${li + 1}: ${ok} after ${Date.now() - tFwd} ms`);
 }
 
+// math: cursor inside `$...$`; the caret must sit at the edge of the word just before or just
+// after the formula, on its line (`LTXP_E2E_MATH=1`, for test/math)
+let mathOk = 0, mathTried = 0, mathBox = 0;
+if (process.env.LTXP_E2E_MATH) {
+  const cands = lines.flatMap((l, i) => [...l.matchAll(/(q[a-z]+) (\$[^$]+\$) (q[a-z]+)/g)].map((m) => ({ li: i, m })));
+  for (const { li, m } of cands.filter((_, k) => k % Math.max(1, Math.floor(cands.length / N_FORWARD)) === 0).slice(0, N_FORWARD)) {
+    const col = m.index + m[1].length + 1 + Math.floor(m[2].length / 2);
+    mathTried++;
+    await sleep(300);
+    await page.evaluate(() => document.querySelectorAll(".marker").forEach((x) => x.remove()));
+    lua(`vim.api.nvim_win_set_cursor(0, {${li + 1}, ${col}})`);
+    const ok = await page.waitForFunction(([prev, next]) => {
+      if (document.querySelector(".marker.box")) return "box";
+      const mk = document.querySelector(".marker.caret");
+      if (!mk) return null;
+      // In the page's text order, the caret must lie from the end of `prev` to the start of
+      // `next`: on a formula glyph, or at the edge of an adjacent word. (Math glyph positions
+      // on screen are irregular, so compare text order, not pixels.)
+      const mr = mk.getBoundingClientRect();
+      const at = document.caretPositionFromPoint(mr.left + 1, mr.top + mr.height / 2);
+      const spans = [...mk.parentElement.querySelectorAll(".textLayer span:not(:has(span))")];
+      let text = "", caretAt = -1;
+      for (const sp of spans) {
+        if (at && sp.firstChild === at.offsetNode) caretAt = text.length + at.offset;
+        text += sp.textContent + "\n";
+      }
+      const pi = text.search(new RegExp(`(?<![A-Za-z])${prev}(?![A-Za-z])`));
+      const ni = text.search(new RegExp(`(?<![A-Za-z])${next}(?![A-Za-z])`));
+      if (pi < 0 || ni < 0) return "words not on marker page";
+      if (caretAt < 0) return "caret not on text";
+      return caretAt >= pi + prev.length - 1 && caretAt <= ni + 1 ? "ok" : `caret at text ${caretAt}, outside ${pi + prev.length}..${ni}: "${text.slice(caretAt - 8, caretAt)}|${text.slice(caretAt, caretAt + 8)}"`;
+    }, [m[1], m[3]], { timeout: 8000 }).then((h) => h.jsonValue()).catch(() => "no marker");
+    if (ok === "ok") mathOk++;
+    else if (ok === "box") mathBox++;
+    else fail(`math ${m[2]} line ${li + 1}: ${ok}`);
+  }
+  console.log(`math cursor next to its formula ${mathOk}/${mathTried} (box only ${mathBox})`);
+  // click a formula glyph between `prev` and `next`: the editor cursor must land in the
+  // source from the end of `prev` to the start of `next`
+  let clickOk = 0, clickTried = 0;
+  for (const { li, m } of cands.slice(0, N_FORWARD)) {
+    const lo = m.index + m[1].length, hi = m.index + m[0].length - m[3].length;
+    // move the cursor away first: its reveal scrolls the viewer, which must settle before clicking
+    lua(`vim.api.nvim_win_set_cursor(0, {1, 0})`);
+    await sleep(800);
+    const pick = await page.evaluate(([prev]) => {
+      for (const pg of document.querySelectorAll(".page")) {
+        for (const sp of pg.querySelectorAll(".textLayer span:not(:has(span))")) {
+          const i = sp.textContent.search(new RegExp(`(?<![A-Za-z])${prev}(?![A-Za-z])`));
+          if (i < 0) continue;
+          sp.scrollIntoView({ block: "center" });
+          const r = document.createRange();
+          r.setStart(sp.firstChild, i + prev.length - 1);
+          r.setEnd(sp.firstChild, i + prev.length);
+          const rect = r.getBoundingClientRect();
+          // just right of `prev`, past the space: the formula's first glyph
+          return { x: rect.right + rect.width * 1.6, y: rect.top + rect.height / 2 };
+        }
+      }
+      return null;
+    }, [m[1], m[3]]);
+    if (!pick) continue;
+    clickTried++;
+    await sleep(200);
+    await page.mouse.click(pick.x, pick.y);
+    const got = await waitFor(() => {
+      const [l, col] = lua("vim.api.nvim_win_get_cursor(0)");
+      return l !== 1 || col !== 0 ? { line: l - 1, col } : null;
+    }, 3000, "cursor jump").catch(() => null);
+    if (got && got.line === li && got.col >= lo - 1 && got.col <= hi + 1) clickOk++;
+    else fail(`math click ${m[2]} line ${li + 1} -> ${JSON.stringify(got)}, want line ${li} cols ${lo}..${hi}`);
+  }
+  console.log(`math click lands in its formula ${clickOk}/${clickTried}`);
+}
+
 console.log(`typing latency ${latencyMs} ms; inverse exact ${exact}/${tried} (same line only ${sameLine}); forward exact ${fwdExact}/${fwdTried} (box only ${fwdBox})`);
 await browser.close();
 keys("<Esc>:qa!<CR>");

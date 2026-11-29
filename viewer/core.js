@@ -27,10 +27,12 @@ export const viewer = {
 };
 
 /** Best spot in rendered `text` for source letters `before`|`after`, preferring UTF-16 offset
- * `prefer16`: `{pos, score}` with `pos` a UTF-16 offset into `text`. */
-export function matchText(text, before, after, prefer16) {
+ * `prefer16`: `{pos, score}` with `pos` a UTF-16 offset into `text`. With `maxSkip`, a spot
+ * whose own letters have no match (math) anchors on the nearest matching text up to that many
+ * letters away. */
+export function matchText(text, before, after, prefer16, maxSkip = 0) {
   const args = [put(text), put(before), put(after)];
-  w.match_text(...args.flatMap(([p, n]) => [p, n]), prefer16);
+  w.match_text(...args.flatMap(([p, n]) => [p, n]), prefer16, maxSkip);
   args.forEach(([, , free]) => free());
   return { pos: w.match_pos(), score: w.match_score() };
 }

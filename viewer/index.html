@@ -13,6 +13,10 @@
   .page canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
   .page .textLayer { cursor: default; }
   .marker { position: absolute; z-index: 5; pointer-events: none; }
+  .linkLayer { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+  .linkLayer a { position: absolute; pointer-events: auto; }
+  .linkLayer a:hover { background: #36f2; outline: 1px solid #36f6; }
+  .linkPopup { position: fixed; z-index: 20; overflow: hidden; background: white; border: 1px solid #888; box-shadow: 0 4px 16px #0008; border-radius: 4px; pointer-events: none; }
   .marker.caret { width: 2px; background: #e33; animation: blink 1s 3; }
   .marker.box { background: #fd03; }
   @keyframes blink { 50% { opacity: 0; } }

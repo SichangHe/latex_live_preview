@@ -1,12 +1,19 @@
 //! SyncTeX queries refined to exact characters by letter matching; see `docs/sync.md`.
 //! The matching itself is in `ltxp_core::text`, shared with the browser viewer.
-pub use ltxp_core::text::{MIN_MATCH, best_split, byte2pos, line_starts, pos2byte, source_letters};
+pub use ltxp_core::text::{
+    ANCHOR_DIST, MIN_MATCH, Macros, anchored_split, byte2pos, collect_macros, line_starts,
+    pos2byte, source_letters,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const WINDOW_LINES: usize = 6;
-const CONTEXT_CHARS: usize = 40;
+/// Letters of context on each side of a spot; long enough to skip past a formula and still match.
+const CONTEXT_CHARS: usize = 80;
+// 🧑 "if you cannot find where a thing is, you look forward and backward to find things you can indeed map back"
+/// Most letters to skip on each side of a spot whose own letters have no match (math, symbols).
+const ANCHOR_SKIP: usize = 60;
 /// Below this fraction of context letters matched near the SyncTeX line, search the file.
 const MIN_FIT: f64 = 0.8;
 /// A match elsewhere in the file must cover at least this fraction of the context letters,
@@ -45,6 +52,8 @@ pub struct Click {
     pub y: f64,
     pub before: Vec<char>,
     pub after: Vec<char>,
+    /// the document's argument-free text macros, expanded when reading source letters
+    pub macros: std::sync::Arc<Macros>,
 }
 
 // 🧑 "clicking on the preview would teleport. The editor cursor at exactly the correct spot, as opposed to teleporting nearby."
@@ -67,13 +76,17 @@ pub fn inverse(
     };
     let starts = line_starts(&text);
     let line = line.min(starts.len() - 1);
-    let near = |lo: usize, hi: usize| {
-        let (hay, idx) = source_letters(&text[lo..hi]);
+    let want = c.before.len() + c.after.len();
+    let need = MIN_MATCH.min(want).max(1);
+    // Near SyncTeX's line, anchor on the nearest text that matches; file-wide, only exact.
+    let near = |lo: usize, hi: usize, skip: usize| {
+        let (hay, idx) = source_letters(&text[lo..hi], &c.macros);
         let prefer = idx
             .iter()
             .position(|&i| lo + i >= starts[line])
             .unwrap_or(idx.len());
-        let (pos, score) = best_split(&hay, &c.before, &c.after, prefer);
+        let (pos, score, _) =
+            anchored_split(&hay, &c.before, &c.after, prefer, need, skip, ANCHOR_DIST);
         let off = idx
             .get(pos)
             .map(|i| lo + i)
@@ -84,11 +97,9 @@ pub fn inverse(
         .get(line + WINDOW_LINES + 1)
         .copied()
         .unwrap_or(text.len());
-    let want = c.before.len() + c.after.len();
-    let need = MIN_MATCH.min(want).max(1);
-    let mut m = near(starts[line.saturating_sub(WINDOW_LINES)], hi);
+    let mut m = near(starts[line.saturating_sub(WINDOW_LINES)], hi, ANCHOR_SKIP);
     if (m.0 as f64) < MIN_FIT * want as f64 {
-        let all = near(0, text.len());
+        let all = near(0, text.len(), 0);
         if all.0 > m.0 && all.0 as f64 >= MIN_FAR_FIT * want as f64 && all.0 >= need {
             m = all;
         }
@@ -105,7 +116,14 @@ pub fn inverse(
 /// Source position to the PDF boxes SyncTeX gives for it, plus the source letters around it.
 /// The viewer searches the boxes' pages (then all pages) for those letters, since SyncTeX can
 /// point to the wrong lines or page.
-pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -> Option<Value> {
+pub fn forward(
+    pdf: &Path,
+    file: &Path,
+    line: usize,
+    col16: usize,
+    text: &str,
+    macros: &Macros,
+) -> Option<Value> {
     let recs = synctex(&[
         "view",
         "-i",
@@ -132,7 +150,7 @@ pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -
     let off = pos2byte(text, &starts, line, col16);
     let lo = text.floor_char_boundary(off.saturating_sub(4 * CONTEXT_CHARS));
     let hi = text.ceil_char_boundary((off + 4 * CONTEXT_CHARS).min(text.len()));
-    let before: String = source_letters(&text[lo..off])
+    let before: String = source_letters(&text[lo..off], macros)
         .0
         .into_iter()
         .rev()
@@ -141,7 +159,7 @@ pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -
         .into_iter()
         .rev()
         .collect();
-    let after: String = source_letters(&text[off..hi])
+    let after: String = source_letters(&text[off..hi], macros)
         .0
         .into_iter()
         .take(CONTEXT_CHARS)

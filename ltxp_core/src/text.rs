@@ -4,6 +4,9 @@ use vstd::prelude::*;
 
 /// Fewest matching letters to trust a match; weaker matches are chance hits on common words.
 pub const MIN_MATCH: usize = 12;
+/// Farthest, in letters, an anchor found by skipping (`anchored_split`) may be from where
+/// SyncTeX points: about three lines of text.
+pub const ANCHOR_DIST: usize = 250;
 
 /// Commands whose braced argument is not printed as text (keys, labels, paths, environment
 /// names). Commands named `*cite*` or `*ref` are treated the same.
@@ -48,11 +51,111 @@ pub fn rendered_letters(text: &str) -> (Vec<char>, Vec<usize>) {
     (chars, idx)
 }
 
+/// Argument-free user macros and their bodies, e.g. `sysname` → `UISplit`.
+pub type Macros = std::collections::HashMap<String, String>;
+
+/// Most nested macro expansions followed when computing letters.
+const MAX_EXPAND_DEPTH: usize = 8;
+
+// 🧑 "Is it also possible that you can resolve macros? Or just ignore them"
+/// Collects argument-free text macros defined in `text` with `\newcommand`, `\renewcommand`,
+/// `\providecommand` (and starred forms) or `\def`, into `out`. Definitions with parameters
+/// are left out, so their uses are ignored instead.
+pub fn collect_macros(text: &str, out: &mut Macros) {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let mut k = 0;
+    while k < cs.len() {
+        if cs[k].1 != '\\' {
+            k += 1;
+            continue;
+        }
+        let (cmd, after) = control_word(&cs, k + 1);
+        k = after.max(k + 1);
+        let is_new = matches!(
+            cmd.as_str(),
+            "newcommand" | "renewcommand" | "providecommand"
+        );
+        if !is_new && cmd != "def" {
+            continue;
+        }
+        let mut j = skip_space(&cs, k);
+        if is_new && cs.get(j).is_some_and(|c| c.1 == '*') {
+            j = skip_space(&cs, j + 1);
+        }
+        // the macro's name: `\name` or `{\name}`
+        let braced = cs.get(j).is_some_and(|c| c.1 == '{');
+        if braced {
+            j = skip_space(&cs, j + 1);
+        }
+        if !cs.get(j).is_some_and(|c| c.1 == '\\') {
+            continue;
+        }
+        let (name, mut j) = control_word(&cs, j + 1);
+        if name.is_empty() {
+            continue;
+        }
+        if braced {
+            j = skip_space(&cs, j);
+            if !cs.get(j).is_some_and(|c| c.1 == '}') {
+                continue;
+            }
+            j += 1;
+        }
+        j = skip_space(&cs, j);
+        // parameters: `[n]` for \newcommand, `#1` before the body for \def
+        if cs.get(j).is_some_and(|c| c.1 == '[' || c.1 == '#') {
+            continue;
+        }
+        if !cs.get(j).is_some_and(|c| c.1 == '{') {
+            continue;
+        }
+        let end = skip_group(&cs, j, '{', '}');
+        let body_lo = cs[j].0 + 1;
+        let body_hi = cs.get(end.saturating_sub(1)).map_or(text.len(), |c| c.0);
+        let body = &text[body_lo.min(body_hi)..body_hi];
+        if !body.contains('#') && (cmd != "providecommand" || !out.contains_key(&name)) {
+            out.insert(name, body.to_string());
+        }
+        k = end;
+    }
+}
+
+/// The control word (letters and `@`) starting at `k`, and the index after it.
+fn control_word(cs: &[(usize, char)], mut k: usize) -> (String, usize) {
+    let start = k;
+    while k < cs.len() && (cs[k].1.is_ascii_alphabetic() || cs[k].1 == '@') {
+        k += 1;
+    }
+    (cs[start..k].iter().map(|(_, c)| c).collect(), k)
+}
+
+fn skip_space(cs: &[(usize, char)], mut k: usize) -> usize {
+    while k < cs.len() && cs[k].1.is_whitespace() {
+        k += 1;
+    }
+    k
+}
+
 /// Letters and digits of LaTeX `text`, as `rendered_letters`, with each one's byte offset.
 /// Comments, control-sequence names and arguments that are not printed (see `HIDDEN_ARG`) are
-/// skipped, so the letters resemble the typeset text.
-pub fn source_letters(text: &str) -> (Vec<char>, Vec<usize>) {
+/// skipped, so the letters resemble the typeset text. A use of a macro in `macros` counts as
+/// its expansion's letters, all at the macro's offset.
+pub fn source_letters(text: &str, macros: &Macros) -> (Vec<char>, Vec<usize>) {
     let (mut chars, mut idx) = (Vec::new(), Vec::new());
+    letters_into(text, macros, None, 0, &mut chars, &mut idx);
+    (chars, idx)
+}
+
+/// `source_letters` of `text` into `chars`/`idx`; inside a macro expansion, every letter gets
+/// offset `at` instead of its own.
+fn letters_into(
+    text: &str,
+    macros: &Macros,
+    at: Option<usize>,
+    depth: usize,
+    chars: &mut Vec<char>,
+    idx: &mut Vec<usize>,
+) {
     let cs: Vec<(usize, char)> = text.char_indices().collect();
     let mut k = 0;
     while k < cs.len() {
@@ -65,34 +168,27 @@ pub fn source_letters(text: &str) -> (Vec<char>, Vec<usize>) {
             continue;
         }
         if c == '\\' {
-            let start = k;
-            while k < cs.len() && (cs[k].1.is_ascii_alphabetic() || cs[k].1 == '@') {
-                k += 1;
-            }
-            if k == start {
+            let (name, end) = control_word(&cs, k);
+            if name.is_empty() {
                 k += 1;
                 continue;
             }
-            let name: String = cs[start..k].iter().map(|(_, c)| c).collect();
-            let name = name.trim_end_matches('*');
-            if HIDDEN_ARG.contains(&name) || name.contains("cite") || name.ends_with("ref") {
+            k = end;
+            let base = name.trim_end_matches('*');
+            if HIDDEN_ARG.contains(&base) || base.contains("cite") || base.ends_with("ref") {
                 k = skip_args(&cs, k);
+            } else if let Some(body) = macros.get(&name).filter(|_| depth < MAX_EXPAND_DEPTH) {
+                letters_into(body, macros, Some(at.unwrap_or(i)), depth + 1, chars, idx);
             }
             continue;
         }
-        push_letters(c, i, &mut chars, &mut idx);
+        push_letters(c, at.unwrap_or(i), chars, idx);
     }
-    (chars, idx)
 }
 
 /// Index after a command's `*`, optional `[...]` arguments and first `{...}` argument at `k`.
 fn skip_args(cs: &[(usize, char)], mut k: usize) -> usize {
-    let skip_space = |mut k: usize| {
-        while k < cs.len() && cs[k].1.is_whitespace() {
-            k += 1;
-        }
-        k
-    };
+    let skip_space = |k| skip_space(cs, k);
     k = skip_space(k);
     if cs.get(k).is_some_and(|c| c.1 == '*') {
         k = skip_space(k + 1);
@@ -262,3 +358,47 @@ pub fn best_split(hay: &[char], before: &[char], after: &[char], prefer: usize) 
 }
 
 } // verus!
+
+/// Like `best_split`, but when the letters right at the spot have no match in `hay` (math,
+/// symbols, figures), looks backward and forward for the nearest text that does: skips up to
+/// `max_skip` letters of `before` (from its end) or of `after` (from its start), the fewest
+/// first, until that side alone matches at least `need` letters within `max_dist` letters of
+/// `prefer` (an anchor further away is more likely a repeated phrase than the spot). The result
+/// is then the end of the matching text before the spot, or the start of the matching text
+/// after it. Returns (position, score, skipped).
+pub fn anchored_split(
+    hay: &[char],
+    before: &[char],
+    after: &[char],
+    prefer: usize,
+    need: usize,
+    max_skip: usize,
+    max_dist: usize,
+) -> (usize, usize, usize) {
+    let exact = best_split(hay, before, after, prefer);
+    if exact.1 >= need {
+        return (exact.0, exact.1, 0);
+    }
+    let near = |(pos, score): (usize, usize)| {
+        (score >= need && pos.abs_diff(prefer) <= max_dist).then_some((pos, score))
+    };
+    for skip in 0..=max_skip {
+        let back = (skip < before.len())
+            .then(|| near(best_split(hay, &before[..before.len() - skip], &[], prefer)))
+            .flatten();
+        let fwd = (skip < after.len())
+            .then(|| near(best_split(hay, &[], &after[skip..], prefer)))
+            .flatten();
+        let best = match (back, fwd) {
+            (Some(b), Some(f)) => Some(if f.1 > b.1 { f } else { b }),
+            (b, f) => b.or(f),
+        };
+        if let Some((pos, score)) = best {
+            return (pos, score, skip);
+        }
+        if skip >= before.len() && skip >= after.len() {
+            break;
+        }
+    }
+    (exact.0, exact.1, 0)
+}

@@ -2,11 +2,15 @@
  * visible pages that changed, and maps clicks/cursor to exact characters; see docs/viewer.md. */
 import * as pdfjs from "/pdf.mjs";
 import { clickContext, matchText, viewer } from "/core.js";
+import { linkLayer } from "/links.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.mjs";
 /** One worker for all documents; a worker per document costs ~80 ms to start. */
 const worker = new pdfjs.PDFWorker();
-const CONTEXT_CHARS = 40;
+/** Letters of context on each side of a click; long enough to skip past a formula. */
+const CONTEXT_CHARS = 80;
+/** Most letters to skip each way to anchor on matching text next to math (`ltxp/src/sync.rs`). */
+const ANCHOR_SKIP = 60;
 const pagesEl = document.getElementById("pages");
 const statusEl = document.getElementById("status");
 /** kind (`done`|`partial`) -> {gen, url, doc}; which one shows each page, and which pages need
@@ -88,7 +92,8 @@ async function renderPage(i) {
   text.style.setProperty("--scale-factor", z);
   await new pdfjs.TextLayer({ textContentSource: await page.getTextContent(), container: text, viewport: vp }).render();
   Object.assign(p.el.style, { width: `${vp.width}px`, height: `${vp.height}px` });
-  p.el.replaceChildren(canvas, text);
+  const links = await linkLayer(() => sourceFor(i)?.doc, page, vp, jumpTo).catch(() => document.createElement("div"));
+  p.el.replaceChildren(canvas, text, links);
   // Redrawing removed the marker; place it again, since the text may have moved.
   if (lastReveal && markerPage === i) reveal(lastReveal, false);
   viewer.drawn(i, src.gen);
@@ -113,6 +118,20 @@ async function load(msg) {
   statusEl.textContent = `gen ${msg.gen} ${msg.kind}`;
 }
 
+/** Scrolls the preview to `top` PDF points below the top of page `page`, flashing the spot. */
+function jumpTo({ page, top }) {
+  const p = pages[page];
+  if (!p) return;
+  const z = p.zoom ?? zoom();
+  const y = p.el.getBoundingClientRect().top + top * z;
+  scrollBy({ top: y - 40 });
+  const flash = document.createElement("div");
+  flash.className = "marker box";
+  Object.assign(flash.style, { left: "0px", top: `${top * z - 4}px`, width: "100%", height: "24px" });
+  p.el.append(flash);
+  setTimeout(() => flash.remove(), 1200);
+}
+
 /** Page text from the text layer, with each span's start offset. */
 function pageText(el) {
   const spans = [...el.querySelectorAll(".textLayer span:not(:has(span))")];
@@ -130,22 +149,34 @@ function onClick(ev) {
   const el = ev.target.closest(".page");
   if (!el) return;
   const i = Number(el.dataset.page);
-  if (!pages[i].url) return;
+  // A page not needing a redraw shows the same as its current source PDF, whose files the
+  // server still has; the PDF it was drawn from may be cleaned up already.
+  const url = viewer.needsRedraw(i) ? pages[i].url : sourceFor(i)?.url ?? pages[i].url;
+  if (!url) return;
   const rect = el.getBoundingClientRect();
   const z = pages[i].zoom ?? zoom();
   let before = "";
   let after = "";
+  const { spans, starts, text } = pageText(el);
   const caret = document.caretPositionFromPoint?.(ev.clientX, ev.clientY);
-  const node = caret?.offsetNode;
-  const span = node?.parentElement?.closest(".textLayer span");
-  if (span && el.contains(span)) {
-    const { spans, starts, text } = pageText(el);
-    const k = spans.indexOf(span);
-    if (k >= 0) ({ before, after } = clickContext(text, starts[k] + caret.offset, CONTEXT_CHARS));
+  const span = caret?.offsetNode?.parentElement?.closest(".textLayer span");
+  let k = span && el.contains(span) ? spans.indexOf(span) : -1;
+  let off = k >= 0 ? caret.offset : 0;
+  // 🧑 "if you cannot find where a thing is, you look forward and backward to find things you can indeed map back"
+  // Between glyphs (gaps around formulas, figures): use the nearest text on the same line.
+  if (k < 0) {
+    let best = Infinity;
+    spans.forEach((sp, j) => {
+      const r = sp.getBoundingClientRect();
+      if (ev.clientY < r.top - 2 || ev.clientY > r.bottom + 2) return;
+      const d = ev.clientX < r.left ? r.left - ev.clientX : ev.clientX > r.right ? ev.clientX - r.right : 0;
+      if (d < best) [best, k, off] = [d, j, ev.clientX < r.left ? 0 : sp.textContent.length];
+    });
   }
+  if (k >= 0) ({ before, after } = clickContext(text, starts[k] + off, CONTEXT_CHARS));
   fetch("/click", {
     method: "POST",
-    body: JSON.stringify({ url: pages[i].url, page: i, x: (ev.clientX - rect.left) / z, y: (ev.clientY - rect.top) / z, before, after }),
+    body: JSON.stringify({ url, page: i, x: (ev.clientX - rect.left) / z, y: (ev.clientY - rect.top) / z, before, after }),
   });
 }
 
@@ -167,13 +198,13 @@ function pageContent(i) {
 }
 
 /** Best `{page, score}` for `before`|`after` among `list`; ties go to pages nearer `hint`s. */
-async function bestPage(list, before, after, hints) {
+async function bestPage(list, before, after, hints, maxSkip = 0) {
   const dist = (i) => Math.min(...hints.map((h) => Math.abs(h - i)));
   let best = { page: null, score: -1 };
   for (const i of list) {
     const text = await pageContent(i);
     if (text == null) continue;
-    const { score } = matchText(text, before, after, 0);
+    const { score } = matchText(text, before, after, 0, maxSkip);
     if (score > best.score || (score === best.score && dist(i) < dist(best.page))) best = { page: i, score };
   }
   return best;
@@ -224,7 +255,7 @@ async function reveal(msg, scroll = true) {
     });
     if (k >= 0) prefer = starts[k];
   }
-  const m = need && text ? matchText(text, before, after, prefer) : { score: -1 };
+  const m = need && text ? matchText(text, before, after, prefer, rec ? ANCHOR_SKIP : 0) : { score: -1 };
   if (m.score >= need && need) {
     const g = m.pos;
     const k = starts.findLastIndex((st) => st <= g);

@@ -22,3 +22,11 @@ redraw bookkeeping (`ltxp_core/src/viewer.rs`, via WASM)
 - records (generation, first changed page) of every PDF message, whether or not that PDF is ever used
 - a drawn page needs a redraw iff some generation between the one it shows and its source changed a page at or before it (`differs`, Verus-verified against that definition)
     - exact whatever order PDFs finish loading in; the old JS kept only the newest message's first changed page and left pages stale when an older PDF finished loading after a newer one
+
+links (`viewer/links.js`; 🧑 "Can we resolve hyperlinks in the viewer? a popup preview of linked-to place like Sioyek does may also be nice")
+- each drawn page gets a link layer from pdf.js annotations (hyperref links): internal links jump within the preview and flash the target; hovering one 250 ms shows a popup rendering of the target's region; web links open in a new tab
+- targets are resolved against the PDF currently backing the page, since an unchanged page outlives the PDF it was drawn from
+- clicks on links do not jump the editor
+- test: `node test/links.mjs`
+
+clicks map through the page's current source PDF when the page needs no redraw, since the PDF it was drawn from may be cleaned up already (run dirs are GC'd after ~10 s)

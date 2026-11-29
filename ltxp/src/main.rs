@@ -196,6 +196,8 @@ struct Project {
     disk_hash: HashMap<PathBuf, u64>,
     /// last seen disk text of TeX inputs, to find the first changed line
     disk_text: HashMap<PathBuf, String>,
+    /// argument-free text macros of the project's inputs, refreshed on each done PDF
+    macros: std::sync::Arc<sync::Macros>,
 }
 
 impl Project {
@@ -398,6 +400,7 @@ impl Server {
             diagnosed: HashSet::new(),
             disk_hash: HashMap::new(),
             disk_text: HashMap::new(),
+            macros: Default::default(),
         };
         for (f, t) in &self.docs {
             p.engine.write_shadow(f, t);
@@ -441,6 +444,11 @@ impl Server {
             return;
         }
         p.done = Some(pdf.clone());
+        let mut macros = sync::Macros::new();
+        for (f, t) in &p.disk_text {
+            sync::collect_macros(self.docs.get(f).unwrap_or(t), &mut macros);
+        }
+        p.macros = std::sync::Arc::new(macros);
         for bib in bib_files(&pdf.dir.join("main.aux"), &p.root) {
             if !bib.starts_with(&p.root) && p.watched_bibs.insert(bib.clone()) {
                 let _ = p.watch_extra.send(bib);
@@ -578,9 +586,26 @@ impl Server {
                 .and_then(Path::file_name)
                 .unwrap_or_default(),
         );
-        if !dir.join("main.synctex").exists() {
-            return;
-        }
+        // A partial PDF's dir is cleaned up once its generation finishes; that generation's
+        // done PDF has the same pages, so map the click there.
+        let dir = if dir.join("main.synctex").exists() {
+            dir
+        } else {
+            let generation = |d: &Path| {
+                let name = d.file_name()?.to_str()?.strip_prefix('g')?;
+                name.split('p').next()?.parse::<u64>().ok()
+            };
+            match &p.done {
+                Some(d) if generation(&dir).is_some() && generation(&dir) == Some(d.generation) => {
+                    d.dir.clone()
+                }
+                _ => {
+                    return log(&format!(
+                        "click on {url}: its PDF is gone and no done PDF of its generation exists"
+                    ));
+                }
+            }
+        };
         let chars = |k: &str| v[k].as_str().unwrap_or("").chars().collect();
         let click = sync::Click {
             pdf: dir.join("main.pdf"),
@@ -589,6 +614,7 @@ impl Server {
             y: v["y"].as_f64().unwrap_or(0.0),
             before: chars("before"),
             after: chars("after"),
+            macros: p.macros.clone(),
         };
         let (docs, tx) = (self.docs.clone(), self.tx.clone());
         std::thread::spawn(move || {
@@ -618,18 +644,25 @@ impl Server {
         );
         self.reveal_seq += 1;
         let (seq, tx) = (self.reveal_seq, self.tx.clone());
-        std::thread::spawn(move || match sync::forward(&pdf, &file, line, col, &text) {
-            Some(mut v) => {
-                v["type"] = "reveal".into();
-                let _ = tx.send(Msg::Reveal(seq, v));
-            }
-            None => log(&format!(
-                "no SyncTeX position for {}:{} in {}",
-                file.display(),
-                line + 1,
-                pdf.display()
-            )),
-        });
+        let macros = self
+            .project
+            .as_ref()
+            .map(|p| p.macros.clone())
+            .unwrap_or_default();
+        std::thread::spawn(
+            move || match sync::forward(&pdf, &file, line, col, &text, &macros) {
+                Some(mut v) => {
+                    v["type"] = "reveal".into();
+                    let _ = tx.send(Msg::Reveal(seq, v));
+                }
+                None => log(&format!(
+                    "no SyncTeX position for {}:{} in {}",
+                    file.display(),
+                    line + 1,
+                    pdf.display()
+                )),
+            },
+        );
     }
 
     /// An editor buffer changed from 0-based `first_line` on.

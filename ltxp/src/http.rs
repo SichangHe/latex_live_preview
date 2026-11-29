@@ -7,12 +7,17 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-const ASSETS: [(&str, &str, &[u8]); 7] = [
+const ASSETS: [(&str, &str, &[u8]); 8] = [
     ("/", "text/html", include_bytes!("../../viewer/index.html")),
     (
         "/viewer.js",
         "text/javascript",
         include_bytes!("../../viewer/viewer.js"),
+    ),
+    (
+        "/links.js",
+        "text/javascript",
+        include_bytes!("../../viewer/links.js"),
     ),
     (
         "/core.js",

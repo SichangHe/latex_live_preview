@@ -1,7 +1,7 @@
 //! C ABI for `viewer/viewer.js`: one `Viewer`, and letter matching on page text. Strings go
 //! in as UTF-8 written into memory from `alloc`; numbers are `u32`.
 use crate::sched::Kind;
-use crate::text::{best_split, rendered_letters};
+use crate::text::{ANCHOR_DIST, MIN_MATCH, anchored_split, rendered_letters};
 use crate::viewer::Viewer;
 use std::cell::RefCell;
 
@@ -81,8 +81,9 @@ pub extern "C" fn v_invalidate() {
 }
 
 /// Matches source letters `before`|`after` (already letters) in rendered `text`, preferring
-/// the letter at or after UTF-16 offset `prefer16`. Read the result with `match_pos` and
-/// `match_score`.
+/// the letter at or after UTF-16 offset `prefer16`. When the letters at the spot itself have
+/// no match, skips up to `max_skip` letters each way to anchor on the nearest text that does
+/// (`text::anchored_split`). Read the result with `match_pos` and `match_score`.
 ///
 /// # Safety
 /// Each pointer and length is a UTF-8 string from `alloc`.
@@ -95,6 +96,7 @@ pub unsafe extern "C" fn match_text(
     after: *const u8,
     after_n: u32,
     prefer16: u32,
+    max_skip: u32,
 ) {
     let (text, before, after) = unsafe {
         (
@@ -110,7 +112,16 @@ pub unsafe extern "C" fn match_text(
         .iter()
         .position(|&i| i >= prefer16 as usize)
         .unwrap_or(idx.len());
-    let (pos, score) = best_split(&hay, &before, &after, prefer);
+    let need = MIN_MATCH.min(before.len() + after.len()).max(1);
+    let (pos, score, _) = anchored_split(
+        &hay,
+        &before,
+        &after,
+        prefer,
+        need,
+        max_skip as usize,
+        ANCHOR_DIST,
+    );
     let at = idx.get(pos).copied().unwrap_or(text.encode_utf16().count());
     MATCH.with_borrow_mut(|m| *m = (at as u32, score as u32));
 }

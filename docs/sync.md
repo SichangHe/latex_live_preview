@@ -35,3 +35,14 @@ confidence (since v0.0.9)
 - source letters skip arguments that are not printed: `\cite`/`\ref`-like keys, `\label`, `\begin`/`\end`, paths
 - a marker is placed again after its page redraws (edits trigger redraws)
 - tests: `LTXP_E2E_UNIQUE=1 LTXP_E2E_ROOT=DIR node test/e2e.mjs FILE` runs click/cursor checks on a real paper, using words unique in its source and PDF
+
+nothing matches at the spot (🧑 "if you cannot find where a thing is, you look forward and backward to find things you can indeed map back")
+- math, symbols and figures render glyphs whose letters differ from the source's
+- `anchored_split` (`ltxp_core/src/text.rs`): if the exact match is too weak, skip letters off the end of `before` or the start of `after` (fewest first, up to 60) until that side alone matches ≥ 12 letters within ~3 lines (250 letters) of where SyncTeX points; the spot is then the end of the text before, or the start of the text after
+- context is 80 letters each side, so enough remains after skipping a formula
+- clicks between glyphs (gaps around formulas) use the nearest text span on the same line
+- `test/math`, `LTXP_E2E_MATH=1 node test/e2e.mjs test/math/main.tex`: cursor in a formula → caret within or next to it 28/30 (was 19/30, plus 11 SyncTeX-box fallbacks); click on a formula → editor lands in it 29/30
+
+macros (🧑 "Is it also possible that you can resolve macros? Or just ignore them")
+- `collect_macros`: argument-free `\newcommand`/`\renewcommand`/`\providecommand`/`\def` text macros from all project inputs, refreshed on each done PDF; a use counts as its expansion's letters (nested up to 8 deep)
+- macros with arguments, or undefined ones: name ignored, arguments kept; what still mismatches falls to the anchoring above
