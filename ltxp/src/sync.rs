@@ -62,23 +62,55 @@ pub fn inverse(
     c: &Click,
     read_text: impl Fn(&Path) -> Option<String>,
 ) -> Option<(PathBuf, usize, usize)> {
-    let recs = synctex(&[
-        "edit",
-        "-o",
-        &format!("{}:{}:{}:{}", c.page, c.x, c.y, c.pdf.display()),
-    ]);
-    let rec = recs.first()?;
-    let file = PathBuf::from(field(rec, "Input")?);
-    let file = file.canonicalize().unwrap_or(file);
-    let line = field(rec, "Line")?.parse::<usize>().ok()?.saturating_sub(1);
-    let Some(text) = read_text(&file) else {
-        return Some((file, line, 0));
-    };
-    let starts = line_starts(&text);
+    // SyncTeX can name the wrong file or line, e.g. at the boundary of two macros' arguments;
+    // also ask about points beside the click on the same text line, and keep the candidate
+    // whose source text matches the clicked text best. The click point's own answer wins ties.
+    let mut cands: Vec<(PathBuf, usize)> = vec![];
+    for dx in [0.0, -30.0, 30.0, -80.0, 80.0] {
+        let recs = synctex(&[
+            "edit",
+            "-o",
+            &format!("{}:{}:{}:{}", c.page, c.x + dx, c.y, c.pdf.display()),
+        ]);
+        let Some(rec) = recs.first() else { continue };
+        let (Some(file), Some(line)) = (
+            field(rec, "Input"),
+            field(rec, "Line").and_then(|l| l.parse::<usize>().ok()),
+        ) else {
+            continue;
+        };
+        let file = PathBuf::from(file);
+        let cand = (file.canonicalize().unwrap_or(file), line.saturating_sub(1));
+        if !cands.contains(&cand) {
+            cands.push(cand);
+        }
+    }
+    let first = cands.first()?.clone();
+    let mut best: Option<(usize, PathBuf, usize, usize)> = None;
+    for (file, line) in cands {
+        let Some(text) = read_text(&file) else {
+            continue;
+        };
+        if let Some((score, l, col)) = match_in(c, &text, line)
+            && best.as_ref().is_none_or(|b| score > b.0)
+        {
+            best = Some((score, file, l, col));
+        }
+    }
+    match best {
+        Some((_, f, l, col)) => Some((f, l, col)),
+        None => Some((first.0, first.1, 0)),
+    }
+}
+
+/// The spot in `text` best matching the click's letters, near 0-based `line` (anchoring on
+/// nearby text if the spot itself has no match), else anywhere in the file if that fits much
+/// better. Returns (score, line, UTF-16 column), or None without a confident match.
+fn match_in(c: &Click, text: &str, line: usize) -> Option<(usize, usize, usize)> {
+    let starts = line_starts(text);
     let line = line.min(starts.len() - 1);
     let want = c.before.len() + c.after.len();
     let need = MIN_MATCH.min(want).max(1);
-    // Near SyncTeX's line, anchor on the nearest text that matches; file-wide, only exact.
     let near = |lo: usize, hi: usize, skip: usize| {
         let (hay, idx) = source_letters(&text[lo..hi], &c.macros);
         let prefer = idx
@@ -106,10 +138,10 @@ pub fn inverse(
     }
     match m {
         (score, Some(off)) if score >= need => {
-            let (l, col) = byte2pos(&text, &starts, off);
-            Some((file, l, col))
+            let (l, col) = byte2pos(text, &starts, off);
+            Some((score, l, col))
         }
-        _ => Some((file, line, 0)),
+        _ => None,
     }
 }
 

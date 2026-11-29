@@ -57,6 +57,7 @@ async function openPreview() {
   if (!(await vscode.env.openExternal(vscode.Uri.parse(url)))) {
     vscode.window.showWarningMessage(`ltxp: cannot open a browser; open ${url} yourself`);
   }
+  sendCursor(editor);
 }
 
 function activate(context) {

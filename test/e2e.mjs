@@ -52,6 +52,10 @@ async function waitFor(fn, ms, what) {
 await waitFor(() => fs.existsSync(sock) && lua("vim.bo.filetype") === "tex", 20000, "nvim up");
 await sleep(1500);
 if (lua("#vim.lsp.get_clients()") !== 0) fail("ltxp started without :LtxpPreview");
+// the preview must open at the cursor: put it on a line far into the file first
+const startLine = Math.floor(lua("vim.api.nvim_buf_line_count(0)") * 0.8);
+const startWord = fs.readFileSync(texFile, "utf8").split("\n")[startLine - 1].match(/[A-Za-z]{5,}/)?.[0];
+lua(`vim.api.nvim_win_set_cursor(0, {${startLine}, 0})`);
 keys(":LtxpPreview<CR>");
 const url = await waitFor(() => lua("vim.g.ltxp_url"), 20000, "viewer url");
 const browser = await chromium.launch({ executablePath: CHROME });
@@ -63,6 +67,15 @@ if (process.env.LTXP_E2E_DEBUG) {
 await page.goto(url);
 await page.waitForFunction(() => document.getElementById("status").textContent.includes("done"), null, { timeout: 60000 });
 const lines = fs.readFileSync(texFile, "utf8").split("\n");
+if (startWord) {
+  const opened = await page.waitForFunction((w) => {
+    const mk = document.querySelector(".marker");
+    if (!mk) return false;
+    const r = mk.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight && [...mk.parentElement.querySelectorAll(".textLayer span")].some((s) => s.textContent.includes(w));
+  }, startWord, { timeout: 15000 }).then(() => true, () => false);
+  if (!opened) fail(`preview did not open at the cursor (line ${startLine}, "${startWord}")`);
+}
 
 /** Words to click and search: `W`-prefixed made-up words, or with `LTXP_E2E_UNIQUE=1` (real
  * papers) lowercase words of 6+ letters occurring once in all `.tex` files under

@@ -112,16 +112,62 @@ async function load(msg) {
     const vp = (await doc.getPage(1)).getViewport({ scale: 1 });
     defaultSize = { w: vp.width, h: vp.height };
   }
+  const first = pages.length <= 1;
   layout();
+  if (first && lastReveal) reveal(lastReveal);
   await renderVisible();
   old?.doc.destroy();
   statusEl.textContent = `gen ${msg.gen} ${msg.kind}`;
+}
+
+// 🧑 "We need a way to skip backwards, in the PDF."
+/** Places the preview has jumped away from, and back to (browser-style), as page-relative
+ * positions so they survive relayouts: `{page, frac}` with `frac` the share of that page
+ * above the window's top. */
+const back = [];
+const forward = [];
+const MAX_HISTORY = 100;
+
+function here() {
+  const top = (i) => pages[i].el.getBoundingClientRect();
+  for (let i = 1; i < pages.length; i++) {
+    const r = top(i);
+    if (r.bottom > 0) return { page: i, frac: Math.max(0, -r.top) / r.height };
+  }
+  return null;
+}
+
+function goTo(pos) {
+  const p = pages[pos?.page];
+  if (!p) return;
+  const r = p.el.getBoundingClientRect();
+  scrollBy({ top: r.top + pos.frac * r.height });
+}
+
+/** Records the current place before a jump (link, cursor sync) moves the preview far. */
+function remember() {
+  const pos = here();
+  if (!pos) return;
+  const last = back.at(-1);
+  if (last && last.page === pos.page && Math.abs(last.frac - pos.frac) < 0.05) return;
+  back.push(pos);
+  if (back.length > MAX_HISTORY) back.shift();
+  forward.length = 0;
+}
+
+function stepHistory(from, to) {
+  const pos = from.pop();
+  if (!pos) return;
+  const cur = here();
+  if (cur) to.push(cur);
+  goTo(pos);
 }
 
 /** Scrolls the preview to `top` PDF points below the top of page `page`, flashing the spot. */
 function jumpTo({ page, top }) {
   const p = pages[page];
   if (!p) return;
+  remember();
   const z = p.zoom ?? zoom();
   const y = p.el.getBoundingClientRect().top + top * z;
   scrollBy({ top: y - 40 });
@@ -219,8 +265,10 @@ let markerPage = null;
  * all pages. Without a confident match, highlights SyncTeX's first box instead of guessing. */
 async function reveal(msg, scroll = true) {
   const { page, box, records, before, after } = msg;
-  const seq = ++revealSeq;
   lastReveal = msg;
+  // before the first PDF has loaded, `load` replays this once pages exist
+  if (pages.length <= 1) return;
+  const seq = ++revealSeq;
   const recs = records?.length ? records : [{ page, box }];
   const nPages = pages.length - 1;
   const need = Math.min(MIN_MATCH, before.length + after.length);
@@ -274,7 +322,11 @@ async function reveal(msg, scroll = true) {
   p.el.append(marker);
   markerPage = target;
   const mr = marker.getBoundingClientRect();
-  if (scroll && (mr.top < 0 || mr.bottom > innerHeight)) scrollBy({ top: mr.top - innerHeight / 3 });
+  if (scroll && (mr.top < 0 || mr.bottom > innerHeight)) {
+    // a jump of more than a screen is worth returning from
+    if (Math.abs(mr.top - innerHeight / 3) > innerHeight) remember();
+    scrollBy({ top: mr.top - innerHeight / 3 });
+  }
 }
 
 /** Shows the last finished run's LaTeX errors above the pages; hidden when there are none. */
@@ -286,6 +338,22 @@ function showErrors({ messages, noPdf }) {
 }
 
 document.addEventListener("click", onClick);
+// Back: Alt+Left, Backspace, `[` or the mouse's back button; forward: Alt+Right, `]` or the
+// mouse's forward button.
+addEventListener("keydown", (e) => {
+  const isBack = (e.altKey && e.key === "ArrowLeft") || (!e.altKey && (e.key === "Backspace" || e.key === "["));
+  const isFwd = (e.altKey && e.key === "ArrowRight") || (!e.altKey && e.key === "]");
+  if (isBack || isFwd) {
+    e.preventDefault();
+    return isBack ? stepHistory(back, forward) : stepHistory(forward, back);
+  }
+});
+addEventListener("mouseup", (e) => {
+  if (e.button === 3 || e.button === 4) {
+    e.preventDefault();
+    e.button === 3 ? stepHistory(back, forward) : stepHistory(forward, back);
+  }
+});
 addEventListener("keydown", (e) => {
   const z = { "+": userZoom * 1.2, "=": userZoom * 1.2, "-": userZoom / 1.2, 0: 1 }[e.key];
   if (z === undefined || e.ctrlKey || e.metaKey) return;

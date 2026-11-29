@@ -46,3 +46,5 @@ nothing matches at the spot (🧑 "if you cannot find where a thing is, you look
 macros (🧑 "Is it also possible that you can resolve macros? Or just ignore them")
 - `collect_macros`: argument-free `\newcommand`/`\renewcommand`/`\providecommand`/`\def` text macros from all project inputs, refreshed on each done PDF; a use counts as its expansion's letters (nested up to 8 deep)
 - macros with arguments, or undefined ones: name ignored, arguments kept; what still mismatches falls to the anchoring above
+
+wrong file from SyncTeX: at boundaries between macro arguments (e.g. `\shagentdel{...}\shagentadd{...}`) SyncTeX can name an unrelated file; clicks also query points 30 and 80 pt to each side on the same line, and keep the candidate (file, line) whose source best matches the clicked letters

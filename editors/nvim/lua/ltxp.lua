@@ -54,7 +54,10 @@ function M.preview(buf)
     return
   end
   local running = client_for(buf)
-  if running then return open_preview(running) end
+  if running then
+    open_preview(running)
+    return notify_cursor(buf)
+  end
   local cmd = M.opts.cmd or { "ltxp" }
   if vim.fn.executable(cmd[1]) == 0 then
     vim.notify(("ltxp: %s not found; install ltxp or set cmd in setup()"):format(cmd[1]), vim.log.levels.ERROR)
@@ -68,7 +71,10 @@ function M.preview(buf)
     init_options = { openBrowser = false },
     on_attach = function(client, b)
       track_cursor(b)
-      if b == buf then open_preview(client) end
+      if b == buf then
+        open_preview(client)
+        notify_cursor(b)
+      end
     end,
     on_exit = function(code)
       if code ~= 0 then

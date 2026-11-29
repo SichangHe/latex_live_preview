@@ -105,6 +105,7 @@ fn main() {
         }
     });
     let mut srv = Server {
+        cursor: None,
         open_browser: true,
         tx,
         lsp: lsp_mode,
@@ -240,6 +241,9 @@ struct Server {
     project: Option<Project>,
     next_id: u64,
     reveal_seq: u64,
+    /// last editor cursor (uri, position), shown again when a viewer connects or a first PDF
+    /// is ready, so the preview opens at the cursor
+    cursor: Option<(String, Value)>,
     /// ask the editor to open the viewer when a project starts; clients that open it
     /// themselves pass `initializationOptions.openBrowser = false`
     open_browser: bool,
@@ -309,6 +313,10 @@ impl Server {
                 };
                 if s.write_all(replay.as_bytes()).is_ok() {
                     p.clients.push(s);
+                    // 🧑 "When the preview first opens, it is not synchronized to the cursor position, which it should."
+                    if let Some((uri, pos)) = self.cursor.clone() {
+                        self.reveal(&uri, &pos);
+                    }
                 }
             }
             Msg::Click(v) => self.on_click(&v),
@@ -446,7 +454,12 @@ impl Server {
             p.partial = Some(pdf);
             return;
         }
+        let first_done = p.done.is_none();
         p.done = Some(pdf.clone());
+        if first_done && let Some((uri, pos)) = self.cursor.clone() {
+            self.reveal(&uri, &pos);
+        }
+        let Some(p) = &mut self.project else { return };
         let mut macros = sync::Macros::new();
         for (f, t) in &p.disk_text {
             sync::collect_macros(self.docs.get(f).unwrap_or(t), &mut macros);
@@ -788,7 +801,10 @@ impl Server {
                     p.engine.edit(&file, first_diff_line(&text, &disk) + 1);
                 }
             }
-            "ltxp/cursor" => self.reveal(uri, &params["position"]),
+            "ltxp/cursor" => {
+                self.cursor = Some((uri.to_string(), params["position"].clone()));
+                self.reveal(uri, &params["position"]);
+            }
             "workspace/executeCommand" => {
                 let mut result = Value::Null;
                 match params["command"].as_str() {

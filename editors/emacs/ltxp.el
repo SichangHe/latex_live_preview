@@ -1,7 +1,7 @@
 ;;; ltxp.el --- Instant LaTeX preview with exact two-way SyncTeX -*- lexical-binding: t -*-
 
 ;; URL: https://github.com/SichangHe/latex_live_preview
-;; Version: 0.0.11
+;; Version: 0.0.12
 ;; Package-Requires: ((emacs "29.1"))
 ;; SPDX-License-Identifier: UPL-1.0
 
@@ -77,7 +77,8 @@
     (unless server (user-error "ltxp: could not start %s; see *EGLOT events*" (car ltxp-command)))
     (dolist (b (eglot--managed-buffers server))
       (with-current-buffer b (ltxp-mode 1)))
-    (ltxp--open server)))
+    (ltxp--open server)
+    (ltxp--send-cursor (current-buffer))))
 
 (defun ltxp-log ()
   "Open the LaTeX log of the latest finished compile."

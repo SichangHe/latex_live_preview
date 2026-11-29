@@ -30,3 +30,10 @@ links (`viewer/links.js`; 🧑 "Can we resolve hyperlinks in the viewer? a popup
 - test: `node test/links.mjs`
 
 clicks map through the page's current source PDF when the page needs no redraw, since the PDF it was drawn from may be cleaned up already (run dirs are GC'd after ~10 s)
+
+history (🧑 "We need a way to skip backwards, in the PDF.")
+- link jumps and cursor-sync scrolls of more than a screen record the place left, as (page, fraction of the page); back: Alt+Left, Backspace, `[`, mouse back button; forward: Alt+Right, `]`, mouse forward button
+
+link popups show the whole target page, scrollable; when the target line is a float caption ("Table 3", "Figure 2."), it is placed near the popup's bottom so the float above it shows (🧑 "For the table, maybe we should intelligently, look upwards instead.")
+
+opening at the cursor: the server keeps the last `ltxp/cursor` and reveals it when a viewer connects and on the first done PDF; the editor plugins send the cursor when the preview starts; the viewer replays a reveal that arrived before its first PDF loaded
