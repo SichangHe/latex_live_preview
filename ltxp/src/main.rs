@@ -10,6 +10,9 @@ mod uninstall;
 mod watch;
 
 use engine::{Engine, Kind, Pdf, seed_sig};
+use ltxp_core::policy::{
+    Bib, DiskChange, Rerun, bib_tool, disk_change, first_diff_line, rerun_decision,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -500,19 +503,24 @@ impl Server {
     /// different from those it started with, runs bibtex/biber if needed and compiles again.
     fn rerun_if_stale(&mut self, pdf: &Pdf, force: bool) {
         let Some(p) = &mut self.project else { return };
-        if !force && (seed_sig(&pdf.dir) == pdf.seed || p.auto_reruns >= MAX_AUTO_RERUNS) {
-            return;
-        }
-        p.auto_reruns += 1;
         let aux = std::fs::read_to_string(pdf.dir.join("main.aux")).unwrap_or_default();
-        let bib = if pdf.dir.join("main.bcf").exists() {
-            Some("biber")
-        } else {
-            aux.contains("\\bibdata").then_some("bibtex")
-        };
-        let Some(bib) = bib else {
-            return p.engine.cold(Some(&pdf.dir));
-        };
+        let bib = bib_tool(pdf.dir.join("main.bcf").exists(), &aux);
+        let aux_changed = seed_sig(&pdf.dir) != pdf.seed;
+        match rerun_decision(
+            aux_changed,
+            force,
+            p.auto_reruns,
+            MAX_AUTO_RERUNS,
+            bib != Bib::None,
+        ) {
+            Rerun::No => return,
+            Rerun::Cold => {
+                p.auto_reruns += 1;
+                return p.engine.cold(Some(&pdf.dir));
+            }
+            Rerun::BibThenCold => p.auto_reruns += 1,
+        }
+        let bib = if bib == Bib::Biber { "biber" } else { "bibtex" };
         let (tx, generation, dir, root) = (
             self.tx.clone(),
             p.engine.generation(),
@@ -685,46 +693,44 @@ impl Server {
     /// A file in the project directory was written by something other than the editor.
     fn on_fs(&mut self, path: PathBuf) {
         let Some(p) = &mut self.project else { return };
-        if self.docs.contains_key(&path) {
-            return;
-        }
         let Ok(bytes) = std::fs::read(&path) else {
             return;
         };
         let mut h = DefaultHasher::new();
         bytes.hash(&mut h);
-        if p.disk_hash.insert(path.clone(), h.finish()) == Some(h.finish()) {
-            return;
-        }
+        let content_changed = p.disk_hash.insert(path.clone(), h.finish()) != Some(h.finish());
         let is_input =
             path == p.main_tex || p.engine.reads(&path) || p.disk_text.contains_key(&path);
-        if !is_input && p.engine.busy() {
-            // Written while TeX runs: attributed to shell-escape tools, whose output may differ
-            // every run; reacting would loop.
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let first_diff = p
+            .disk_text
+            .get(&path)
+            .map_or(0, |old| first_diff_line(old, &text));
+        let content_changed = content_changed && p.disk_text.get(&path) != Some(&text);
+        let is_bib = path.extension().is_some_and(|e| e == "bib");
+        let change = disk_change(
+            self.docs.contains_key(&path),
+            content_changed,
+            is_input,
+            p.engine.busy(),
+            is_bib,
+            first_diff,
+        );
+        if change == DiskChange::Ignore {
             return;
         }
+        log(&format!("{} changed on disk", path.display()));
         p.auto_reruns = 0;
         if is_input {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            if p.disk_text.get(&path) == Some(&text) {
-                return;
-            }
-            let line = p
-                .disk_text
-                .get(&path)
-                .map_or(0, |old| first_diff_line(old, &text));
             p.disk_text.insert(path.clone(), text);
-            log(&format!("{} changed on disk", path.display()));
-            return p.engine.edit(&path, line + 1);
         }
-        log(&format!("{} changed on disk", path.display()));
-        let Some(done) = p.done.clone() else {
-            return p.engine.cold(None);
-        };
-        if path.extension().is_some_and(|e| e == "bib") {
-            return self.rerun_if_stale(&done, true);
+        let done = p.done.clone();
+        match (change, done) {
+            (DiskChange::Edit(line), _) => p.engine.edit(&path, line + 1),
+            (_, None) => p.engine.cold(None),
+            (DiskChange::Bib, Some(d)) => self.rerun_if_stale(&d, true),
+            (_, Some(d)) => p.engine.cold(Some(&d.dir)),
         }
-        p.engine.cold(Some(&done.dir));
     }
 
     fn on_lsp(&mut self, msg: Value) {
@@ -1049,13 +1055,6 @@ fn apply_changes(text: &mut String, changes: &[Value]) -> usize {
         text.replace_range(a..b.max(a), new);
     }
     first
-}
-
-fn first_diff_line(a: &str, b: &str) -> usize {
-    a.split('\n')
-        .zip(b.split('\n'))
-        .take_while(|(x, y)| x == y)
-        .count()
 }
 
 fn uri2path(uri: &str) -> PathBuf {

@@ -6,6 +6,7 @@
 // Verus has no specifications for `abs_diff` or `is_multiple_of`, so verified code avoids them.
 #![allow(clippy::manual_abs_diff, clippy::manual_is_multiple_of)]
 
+pub mod policy;
 pub mod sched;
 pub mod text;
 pub mod viewer;

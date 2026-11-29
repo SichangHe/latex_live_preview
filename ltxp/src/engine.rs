@@ -17,6 +17,7 @@ const NOT_SEED: [&str; 3] = ["main.pdf", "main.synctex", "main.log"];
 const WATCHDOG: Duration = Duration::from_secs(3);
 const DRIVER: &str = include_str!("../../engine/driver.lua");
 
+use ltxp_core::policy::{RawEvent, parse_event_line};
 pub use ltxp_core::sched::Kind;
 use ltxp_core::sched::{Action, Event, Scheduler};
 
@@ -296,25 +297,21 @@ impl Engine {
     }
 
     fn parse_event(&mut self, line: &str) -> Option<Event<PathBuf>> {
-        let mut parts = line.splitn(3, ' ');
-        let (generation, kind, rest) = (
-            parts.next()?.parse::<u64>().ok()?,
-            parts.next()?,
-            parts.next().unwrap_or(""),
-        );
-        let mut args = rest.split(' ');
-        Some(match kind {
-            "snap" => {
-                let (page, sub, pid) = (
-                    args.next()?.parse().ok()?,
-                    args.next()?.parse().ok()?,
-                    args.next()?.parse().ok()?,
-                );
-                let mr = rest.splitn(4, ' ').nth(3).unwrap_or("");
-                let read: Vec<(PathBuf, usize)> = mr
-                    .split('\t')
-                    .filter_map(|kv| kv.rsplit_once(':'))
-                    .filter_map(|(f, n)| Some((self.canonical(f), n.parse().ok()?)))
+        Some(match parse_event_line(line)? {
+            RawEvent::Error { generation, msg } => {
+                crate::log(&format!("gen {generation} error: {msg}"));
+                return None;
+            }
+            RawEvent::Event(Event::Snap {
+                generation,
+                page,
+                sub,
+                pid,
+                max_read,
+            }) => {
+                let read: Vec<(PathBuf, usize)> = max_read
+                    .into_iter()
+                    .map(|(f, n)| (self.canonical(&f), n))
                     .collect();
                 let max_read = read
                     .into_iter()
@@ -328,23 +325,11 @@ impl Engine {
                     max_read,
                 }
             }
-            "run" => Event::Run {
-                generation,
-                pid: args.nth(1)?.parse().ok()?,
-            },
-            "partial" => Event::Partial {
-                generation,
-                dir: args.nth(1)?.into(),
-            },
-            "done" => Event::Done {
-                generation,
-                dir: args.next()?.into(),
-            },
-            "error" => {
-                crate::log(&format!("gen {generation} error: {rest}"));
-                return None;
+            RawEvent::Event(Event::Run { generation, pid }) => Event::Run { generation, pid },
+            RawEvent::Event(Event::Partial { generation, dir }) => {
+                Event::Partial { generation, dir }
             }
-            _ => return None,
+            RawEvent::Event(Event::Done { generation, dir }) => Event::Done { generation, dir },
         })
     }
 

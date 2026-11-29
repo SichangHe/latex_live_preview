@@ -28,7 +28,7 @@ pub struct Pdf {
 }
 
 /// A driver event (`engine/driver.lua`), with input file names already resolved to `F`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event<F> {
     /// a snapshot parked at `(page, sub)`, having read each file up to the given line
     Snap {

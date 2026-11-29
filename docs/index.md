@@ -12,7 +12,8 @@
 - CI (`ci.yml`, macOS): equivalence in editor and disk modes; installs the latest release and compiles
 - correctness (🧑 "simulation tests and Verus specs in place of unit tests")
     - `ltxp_core/tests/sim.rs`: seeded simulation of TeX processes, the event pipe, edits, crashing snapshots and a browser loading PDFs in any order; after each run settles, the newest PDF must equal a fresh layout and every viewer page must show it. `SIM_SEED=n` replays a run
-    - Verus: functions inside `verus!` in `ltxp_core` (`best_split`, `pick_resume`, `mark_changed`, `keeps`, `differs`, `source_for`); `verify/check.sh` runs `cargo verus` in a container (prebuilt Verus needs glibc 2.39)
+    - `ltxp_core/tests/policy_sim.rs`: driver event lines (round trip, cut and corrupted lines), reruns for cross-references converging within the cap, shell-escape output never causing rebuild loops
+    - Verus: functions inside `verus!` in `ltxp_core` (`best_split`, `pick_resume`, `mark_changed`, `keeps`, `differs`, `source_for`, `rerun_decision`, `disk_change`); `verify/check.sh` runs `cargo verus` in a container (prebuilt Verus needs glibc 2.39)
 - tests: `../test/` (Node + Playwright, test-only: `cd test && npm install`); build first with `cargo build --release`
     - `e2e.mjs`: Neovim + `ltxp` + Chromium; typing latency, click and cursor accuracy
     - `equivalence.mjs DIR MAIN [EDIT]`: preview equals `latexmk -lualatex -f`, initially and after edits/errors
