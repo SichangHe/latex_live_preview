@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-const ASSETS: [(&str, &str, &[u8]); 6] = [
+const ASSETS: [(&str, &str, &[u8]); 7] = [
     ("/", "text/html", include_bytes!("../../viewer/index.html")),
     (
         "/viewer.js",
@@ -15,9 +15,14 @@ const ASSETS: [(&str, &str, &[u8]); 6] = [
         include_bytes!("../../viewer/viewer.js"),
     ),
     (
-        "/match.js",
+        "/core.js",
         "text/javascript",
-        include_bytes!("../../viewer/match.js"),
+        include_bytes!("../../viewer/core.js"),
+    ),
+    (
+        "/core.wasm",
+        "application/wasm",
+        include_bytes!(concat!(env!("OUT_DIR"), "/core.wasm")),
     ),
     (
         "/pdf.mjs",

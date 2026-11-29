@@ -1,7 +1,7 @@
 /** Browser viewer: composes the newest partial PDF over the last complete one, renders only
  * visible pages that changed, and maps clicks/cursor to exact characters; see docs/viewer.md. */
 import * as pdfjs from "/pdf.mjs";
-import { bestSplit, letters } from "/match.js";
+import { clickContext, matchText, viewer } from "/core.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.mjs";
 /** One worker for all documents; a worker per document costs ~80 ms to start. */
@@ -9,23 +9,18 @@ const worker = new pdfjs.PDFWorker();
 const CONTEXT_CHARS = 40;
 const pagesEl = document.getElementById("pages");
 const statusEl = document.getElementById("status");
-/** kind (`done`|`partial`) -> {gen, url, doc, nPages} */
+/** kind (`done`|`partial`) -> {gen, url, doc}; which one shows each page, and which pages need
+ * redrawing, is decided by `viewer` (ltxp_core). */
 const docs = {};
-/** 1-based page -> {el, ver, shownVer, gen, url, size, zoom}: dirty while `ver !== shownVer`;
- * `gen`/`url` are of the PDF it shows; index 0 unused */
+/** 1-based page -> {el, url, size, zoom}: `url` is of the PDF it shows; index 0 unused */
 const pages = [null];
 let defaultSize = { w: 612, h: 792 };
 /** `+`/`-` scale pages relative to fitting the window width; `0` resets. */
 let userZoom = 1;
 const zoom = () => userZoom * Math.min(2, (innerWidth - 24) / defaultSize.w);
 
-/** Which loaded PDF shows page `i`: the partial if it is newer and has the page. */
-function sourceFor(i) {
-  const { done, partial } = docs;
-  if (partial && (!done || partial.gen > done.gen) && i <= partial.nPages) return partial;
-  if (done && i <= done.nPages) return done;
-  return partial && i <= partial.nPages ? partial : null;
-}
+/** Which loaded PDF shows page `i`. */
+const sourceFor = (i) => docs[viewer.source(i)] ?? null;
 
 const visible = new Set();
 const observer = new IntersectionObserver((entries) => {
@@ -38,12 +33,12 @@ const observer = new IntersectionObserver((entries) => {
 }, { rootMargin: "100% 0px" });
 
 function layout() {
-  const n = Math.max(docs.done?.nPages ?? 0, docs.partial && (!docs.done || docs.partial.gen > docs.done.gen) ? docs.partial.nPages : 0);
+  const n = viewer.nPages();
   while (pages.length - 1 < n) {
     const el = document.createElement("div");
     el.className = "page";
     el.dataset.page = pages.length;
-    pages.push({ el, ver: 1, shownVer: 0, gen: null, url: null, size: null });
+    pages.push({ el, url: null, size: null });
     pagesEl.append(el);
     observer.observe(el);
   }
@@ -60,13 +55,17 @@ function layout() {
   }
 }
 
-/** Renders dirty pages near the viewport, the most central first. */
+/** Renders pages near the viewport that need it, the most central first, until none do. A
+ * failed render (e.g. its PDF was replaced meanwhile) is retried in the next pass. */
 let rendering = Promise.resolve();
 function renderVisible() {
   rendering = rendering.then(async () => {
     const dist = (i) => Math.abs(pages[i].el.getBoundingClientRect().top + pages[i].el.offsetHeight / 2 - innerHeight / 2);
-    const dirty = [...visible].filter((i) => pages[i] && pages[i].ver !== pages[i].shownVer);
-    for (const i of dirty.sort((a, b) => dist(a) - dist(b))) await renderPage(i).catch((e) => console.warn(e));
+    for (let pass = 0; pass < 5; pass++) {
+      const dirty = [...visible].filter((i) => pages[i] && viewer.needsRedraw(i));
+      if (!dirty.length) break;
+      for (const i of dirty.sort((a, b) => dist(a) - dist(b))) await renderPage(i).catch((e) => console.warn(e));
+    }
   });
   return rendering;
 }
@@ -74,8 +73,7 @@ function renderVisible() {
 async function renderPage(i) {
   const src = sourceFor(i);
   const p = pages[i];
-  if (!src || !p || p.ver === p.shownVer) return;
-  const ver = p.ver;
+  if (!src || !p || !viewer.needsRedraw(i)) return;
   const page = await src.doc.getPage(i);
   const z = zoom();
   const vp = page.getViewport({ scale: z });
@@ -93,35 +91,23 @@ async function renderPage(i) {
   p.el.replaceChildren(canvas, text);
   // Redrawing removed the marker; place it again, since the text may have moved.
   if (lastReveal && markerPage === i) reveal(lastReveal, false);
-  p.shownVer = ver;
-  p.gen = src.gen;
+  viewer.drawn(i, src.gen);
   p.url = src.url;
   p.zoom = z;
 }
 
-/** Smallest `firstChanged` of PDFs that were dropped since the last one shown. */
-let missedFirst = Infinity;
-
 async function load(msg) {
+  viewer.message(msg.gen, msg.firstChanged);
   const doc = await pdfjs.getDocument({ url: msg.url, isEvalSupported: false, worker }).promise.catch(() => null);
   if (!doc) return;
-  const cur = docs[msg.kind];
-  if ((cur && cur.gen > msg.gen) || (msg.kind === "partial" && cur?.gen === msg.gen && cur.nPages > doc.numPages)) {
-    missedFirst = Math.min(missedFirst, msg.firstChanged);
-    return doc.destroy();
-  }
-  const first = Math.min(msg.firstChanged, missedFirst);
-  missedFirst = Infinity;
+  if (!viewer.loaded(msg.kind, msg.gen, doc.numPages)) return doc.destroy();
   const old = docs[msg.kind];
-  docs[msg.kind] = { gen: msg.gen, url: msg.url, doc, nPages: doc.numPages };
+  docs[msg.kind] = { gen: msg.gen, url: msg.url, doc };
   if (pages.length <= 1) {
     const vp = (await doc.getPage(1)).getViewport({ scale: 1 });
     defaultSize = { w: vp.width, h: vp.height };
   }
   layout();
-  for (let i = first; i <= doc.numPages && i < pages.length; i++) {
-    if (pages[i].gen !== msg.gen && sourceFor(i)?.gen === msg.gen) pages[i].ver++;
-  }
   await renderVisible();
   old?.doc.destroy();
   statusEl.textContent = `gen ${msg.gen} ${msg.kind}`;
@@ -155,11 +141,7 @@ function onClick(ev) {
   if (span && el.contains(span)) {
     const { spans, starts, text } = pageText(el);
     const k = spans.indexOf(span);
-    if (k >= 0) {
-      const g = starts[k] + caret.offset;
-      before = letters(text.slice(0, g)).str.slice(-CONTEXT_CHARS);
-      after = letters(text.slice(g)).str.slice(0, CONTEXT_CHARS);
-    }
+    if (k >= 0) ({ before, after } = clickContext(text, starts[k] + caret.offset, CONTEXT_CHARS));
   }
   fetch("/click", {
     method: "POST",
@@ -167,21 +149,21 @@ function onClick(ev) {
   });
 }
 
-/** Fewest matching letters to trust a match; weaker matches are chance (`ltxp/src/sync.rs`). */
+/** Fewest matching letters to trust a match; weaker matches are chance (`ltxp_core::text`). */
 const MIN_MATCH = 12;
-/** page key (`url#page`) -> promise of that page's `letters`, from pdf.js text content */
-const pageLettersCache = new Map();
+/** page key (`url#page`) -> promise of that page's text, from pdf.js text content */
+const pageTextCache = new Map();
 
-function pageLetters(i) {
+function pageContent(i) {
   const src = sourceFor(i);
   if (!src) return Promise.resolve(null);
   const key = `${src.url}#${i}`;
-  if (!pageLettersCache.has(key)) {
-    if (pageLettersCache.size > 2000) pageLettersCache.clear();
-    const text = src.doc.getPage(i).then((pg) => pg.getTextContent()).then((tc) => letters(tc.items.map((it) => it.str ?? "").join("")));
-    pageLettersCache.set(key, text.catch(() => null));
+  if (!pageTextCache.has(key)) {
+    if (pageTextCache.size > 2000) pageTextCache.clear();
+    const text = src.doc.getPage(i).then((pg) => pg.getTextContent()).then((tc) => tc.items.map((it) => it.str ?? "").join(""));
+    pageTextCache.set(key, text.catch(() => null));
   }
-  return pageLettersCache.get(key);
+  return pageTextCache.get(key);
 }
 
 /** Best `{page, score}` for `before`|`after` among `list`; ties go to pages nearer `hint`s. */
@@ -189,9 +171,9 @@ async function bestPage(list, before, after, hints) {
   const dist = (i) => Math.min(...hints.map((h) => Math.abs(h - i)));
   let best = { page: null, score: -1 };
   for (const i of list) {
-    const lt = await pageLetters(i);
-    if (!lt) continue;
-    const { score } = bestSplit(lt.str, before, after, 0);
+    const text = await pageContent(i);
+    if (text == null) continue;
+    const { score } = matchText(text, before, after, 0);
     if (score > best.score || (score === best.score && dist(i) < dist(best.page))) best = { page: i, score };
   }
   return best;
@@ -233,7 +215,6 @@ async function reveal(msg, scroll = true) {
   const pr = p.el.getBoundingClientRect();
   const marker = document.createElement("div");
   const { spans, starts, text } = pageText(p.el);
-  const lt = letters(text);
   let prefer = 0;
   if (rec) {
     const top = rec.box.y * z;
@@ -241,11 +222,11 @@ async function reveal(msg, scroll = true) {
       const sr = sp.getBoundingClientRect();
       return sr.bottom - pr.top >= top && sr.top - pr.top <= top + Math.max(rec.box.h, 8) * z;
     });
-    if (k >= 0) prefer = Math.max(0, lt.idx.findIndex((x) => x >= starts[k]));
+    if (k >= 0) prefer = starts[k];
   }
-  const m = need && lt.str ? bestSplit(lt.str, before, after, prefer) : { score: -1 };
+  const m = need && text ? matchText(text, before, after, prefer) : { score: -1 };
   if (m.score >= need && need) {
-    const g = m.pos < lt.idx.length ? lt.idx[m.pos] : text.length;
+    const g = m.pos;
     const k = starts.findLastIndex((st) => st <= g);
     const range = document.createRange();
     const tn = spans[k].firstChild;
@@ -281,7 +262,7 @@ addEventListener("keydown", (e) => {
   dispatchEvent(new Event("resize"));
 });
 addEventListener("resize", () => {
-  for (const p of pages.slice(1)) p.ver++;
+  viewer.invalidate();
   layout();
   renderVisible();
 });

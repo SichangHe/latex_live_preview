@@ -1,0 +1,19 @@
+[package]
+name = "ltxp_core"
+description = "ltxp's pure decision logic, shared by the server (native) and the browser viewer (WASM)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+unicode-normalization = "0.1"
+vstd = { version = "=0.0.0-2026-11-22-0344", default-features = false }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)", "cfg(verus_verify_core)"] }

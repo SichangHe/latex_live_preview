@@ -4,7 +4,8 @@
 problem: SyncTeX maps PDF points to source lines only (column is always -1), and its line is sometimes a neighbor
 
 approach: SyncTeX for the rough spot, then letter matching for the exact character
-- `viewer/match.js` (viewer) and `ltxp/src/sync.rs` (server) implement the same two functions
+- one implementation in `ltxp_core/src/text.rs`, used natively by the server and as WASM by the viewer (`viewer/core.js`)
+    - `best_split` is Verus-verified: returns a position with the highest score, nearest `prefer` among equals
     - `letters(text, tex)`: lowercase letters/digits only, NFKD (ligatures, accents), with index map
         - `tex`: skip control-sequence names and `%` comments
         - so hyphenation, spacing, ligatures, `\emph{...}` braces do not matter

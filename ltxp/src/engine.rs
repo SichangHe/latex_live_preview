@@ -1,6 +1,6 @@
 //! LuaLaTeX generations and their snapshots; see `docs/engine.md`.
 use crate::Msg;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
@@ -17,14 +17,11 @@ const NOT_SEED: [&str; 3] = ["main.pdf", "main.synctex", "main.log"];
 const WATCHDOG: Duration = Duration::from_secs(3);
 const DRIVER: &str = include_str!("../../engine/driver.lua");
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Partial,
-    Done,
-}
+pub use ltxp_core::sched::Kind;
+use ltxp_core::sched::{Action, Event, Scheduler};
 
-/// A complete PDF of generation `generation`: pages before `first_changed` equal the last delivered
-/// done PDF's; `seed` hashes the aux files its lineage started from.
+/// A complete PDF of generation `generation`: pages before `first_changed` equal the last
+/// delivered done PDF's; `seed` hashes the aux files its lineage started from.
 #[derive(Clone, Debug)]
 pub struct Pdf {
     pub generation: u64,
@@ -34,36 +31,15 @@ pub struct Pdf {
     pub seed: u64,
 }
 
-/// Snapshot position: pages shipped, then paragraphs since (0 = right at the page end).
-type SnapKey = (u64, u64);
-
-struct Snap {
-    pid: i32,
-    max_read: HashMap<PathBuf, usize>,
-    generation: u64,
-}
-
+/// Runs TeX processes as `ltxp_core::sched::Scheduler` decides.
 pub struct Engine {
     main_tex: PathBuf,
     run_dir: PathBuf,
     native: PathBuf,
     tx: Sender<Msg>,
-    snaps: BTreeMap<SnapKey, Snap>,
-    /// each parked snapshot costs ~5 MB; beyond `max_snaps`, keep only page snapshots of pages
-    /// divisible by `stride`
-    max_snaps: usize,
-    stride: u64,
-    generation: u64,
-    first_changed: u64,
-    /// a done PDF was delivered since `first_changed` was last reset
-    delivered: bool,
-    seed_of: HashMap<u64, u64>,
-    /// pids running the current generation
-    running: Vec<i32>,
+    sched: Scheduler<PathBuf>,
     /// process groups of cold gens; every snapshot, clone and finisher is inside one
     groups: Vec<i32>,
-    /// resumed generation and its snapshot page, until the clone reports
-    awaiting: Option<(u64, SnapKey)>,
     /// canonical path of each raw path TeX reported
     canonical: HashMap<String, PathBuf>,
     new_inputs: Vec<PathBuf>,
@@ -128,44 +104,30 @@ impl Engine {
             run_dir,
             native,
             tx,
-            snaps: BTreeMap::new(),
-            max_snaps,
-            stride: 1,
-            generation: 0,
-            first_changed: 1,
-            delivered: true,
-            seed_of: HashMap::new(),
-            running: vec![],
+            sched: Scheduler::new(max_snaps),
             groups: vec![],
-            awaiting: None,
             canonical: HashMap::new(),
             new_inputs: vec![],
         })
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.sched.generation()
     }
 
     /// Whether TeX reads `file`, per the snapshots.
     pub fn reads(&self, file: &Path) -> bool {
-        self.snaps.values().any(|s| s.max_read.contains_key(file))
+        self.sched.reads(&file.to_path_buf())
     }
 
     /// A generation is compiling.
     pub fn busy(&self) -> bool {
-        !self.running.is_empty() || self.awaiting.is_some()
+        self.sched.busy()
     }
 
     /// Input files first reported since the last call.
     pub fn take_new_inputs(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.new_inputs)
-    }
-
-    /// Whether snapshot `key` survives thinning: all while under the cap, then only snapshots at
-    /// page ends of pages divisible by `stride`.
-    fn keeps(&self, (page, sub): SnapKey) -> bool {
-        self.stride == 1 || (sub == 0 && page % self.stride == 0)
     }
 
     fn tell_snap(&self, pid: i32, cmd: &str) {
@@ -182,41 +144,42 @@ impl Engine {
         }
     }
 
-    fn drop_snap(&mut self, key: SnapKey) {
-        if let Some(s) = self.snaps.remove(&key) {
-            self.tell_snap(s.pid, "quit");
+    /// Carries out the scheduler's decisions.
+    fn act(&mut self, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::Go { pid, generation } => self.tell_snap(pid, &format!("go {generation}")),
+                Action::Quit { pid } => self.tell_snap(pid, "quit"),
+                Action::Kill { pid } => kill(pid),
+                Action::StartCold {
+                    generation,
+                    seed_dir,
+                } => self.start(generation, seed_dir.as_deref().map(Path::new)),
+                Action::ArmWatchdog { generation } => {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(WATCHDOG);
+                        let _ = tx.send(Msg::Watchdog(generation));
+                    });
+                }
+                Action::Log(m) => crate::log(&m),
+            }
         }
-    }
-
-    fn kill_running(&mut self) {
-        self.running.drain(..).for_each(kill);
-    }
-
-    /// Pages from `page` on may differ from what the viewer last got complete.
-    fn mark_changed(&mut self, page: u64) {
-        self.first_changed = if self.delivered {
-            page
-        } else {
-            self.first_changed.min(page)
-        };
-        self.delivered = false;
     }
 
     /// Compiles from scratch, starting from the aux files in `seed_dir` if given. Existing
     /// snapshots stay usable until the new run replaces them.
     pub fn cold(&mut self, seed_dir: Option<&Path>) {
-        self.kill_running();
-        self.awaiting = None;
-        self.generation += 1;
-        self.mark_changed(1);
-        if seed_dir.is_none() {
-            self.stride = 1;
-        }
-        self.seed_of
-            .insert(self.generation, seed_dir.map_or(0, seed_sig));
-        let dir = self.run_dir.join(format!("g{}", self.generation));
+        let seed = seed_dir.map(|d| (d.to_string_lossy().into_owned(), seed_sig(d)));
+        let a = self.sched.cold(seed);
+        self.act(a);
+    }
+
+    /// Starts a fresh TeX process for `generation`.
+    fn start(&mut self, generation: u64, seed_dir: Option<&Path>) {
+        let dir = self.run_dir.join(format!("g{generation}"));
         if let Err(e) = fs::create_dir(&dir) {
-            return crate::log(&format!("gen {}: {e}", self.generation));
+            return crate::log(&format!("gen {generation}: {e}"));
         }
         for e in seed_dir
             .and_then(|d| fs::read_dir(d).ok())
@@ -238,8 +201,7 @@ impl Engine {
             project.display(),
             std::env::var("TEXINPUTS").unwrap_or_default()
         );
-        let mut spawned = Command::new("lualatex");
-        spawned
+        let spawned = Command::new("lualatex")
             .args([
                 "--shell-escape",
                 "-synctex=-1",
@@ -257,79 +219,35 @@ impl Engine {
             .env("LTXP_SHADOW", self.run_dir.join("shadow"))
             .env("LTXP_DRIVER", self.run_dir.join("driver.lua"))
             .env("LTXP_MAIN", &self.main_tex)
-            .env("LTXP_GEN", self.generation.to_string())
+            .env("LTXP_GEN", generation.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0);
-        let spawned = spawned.spawn();
+            .process_group(0)
+            .spawn();
         match spawned {
             Ok(child) => {
                 let pid = child.id() as i32;
                 self.groups.push(pid);
-                self.running = vec![pid];
                 std::thread::spawn(move || drop(child.wait_with_output()));
-                crate::log(&format!("gen {}: cold start", self.generation));
+                crate::log(&format!("gen {generation}: cold start"));
+                let a = self.sched.started(generation, pid);
+                self.act(a);
             }
-            Err(e) => crate::log(&format!(
-                "gen {}: cannot start lualatex: {e}",
-                self.generation
-            )),
+            Err(e) => crate::log(&format!("gen {generation}: cannot start lualatex: {e}")),
         }
     }
 
     // 🧑 "This also needs to work for very long documents. So you need incremental change support."
-    /// Recompiles after `file` changed from 1-based `line` on: resumes the latest snapshot that
-    /// has not read that line; snapshots that have are dropped.
+    /// Recompiles after `file` changed from 1-based `line` on.
     pub fn edit(&mut self, file: &Path, line: usize) {
-        let stale: Vec<SnapKey> = self
-            .snaps
-            .iter()
-            .filter(|(_, s)| s.max_read.get(file).is_some_and(|&n| n >= line))
-            .map(|(&p, _)| p)
-            .collect();
-        let best = self
-            .snaps
-            .keys()
-            .rev()
-            .find(|p| !stale.contains(p))
-            .copied();
-        let Some(best) = best else {
-            stale.into_iter().for_each(|p| self.drop_snap(p));
-            return self.cold(None);
-        };
-        self.kill_running();
-        self.generation += 1;
-        self.mark_changed(best.0 + 1);
-        let snap = &self.snaps[&best];
-        let seed = self.seed_of.get(&snap.generation).copied().unwrap_or(0);
-        self.seed_of.insert(self.generation, seed);
-        self.tell_snap(snap.pid, &format!("go {}", self.generation));
-        stale.into_iter().for_each(|p| self.drop_snap(p));
-        self.awaiting = Some((self.generation, best));
-        let (tx, generation) = (self.tx.clone(), self.generation);
-        std::thread::spawn(move || {
-            std::thread::sleep(WATCHDOG);
-            let _ = tx.send(Msg::Watchdog(generation));
-        });
-        crate::log(&format!(
-            "gen {}: resume after page {} (+{} paragraphs)",
-            self.generation, best.0, best.1
-        ));
+        let a = self.sched.edit(&file.to_path_buf(), line);
+        self.act(a);
     }
 
     pub fn on_watchdog(&mut self, generation: u64) {
-        if let Some((g, key)) = self.awaiting
-            && g == generation
-            && self.generation == generation
-        {
-            crate::log(&format!(
-                "gen {generation}: snapshot after page {} did not resume; cold start",
-                key.0
-            ));
-            self.snaps.remove(&key);
-            self.cold(None);
-        }
+        let a = self.sched.on_watchdog(generation);
+        self.act(a);
     }
 
     fn shadow_path(&self, file: &Path) -> PathBuf {
@@ -365,95 +283,74 @@ impl Engine {
 
     /// Handles one driver event line `GEN KIND ...`; returns a PDF that became complete.
     pub fn on_event(&mut self, line: &str) -> Option<Pdf> {
+        let ev = self.parse_event(line)?;
+        let (a, pdf) = self.sched.on_event(ev);
+        self.act(a);
+        pdf.map(|p| Pdf {
+            generation: p.generation,
+            kind: p.kind,
+            first_changed: p.first_changed,
+            dir: p.dir.into(),
+            seed: p.seed,
+        })
+    }
+
+    fn parse_event(&mut self, line: &str) -> Option<Event<PathBuf>> {
         let mut parts = line.splitn(3, ' ');
-        let (g, kind, rest) = (
+        let (generation, kind, rest) = (
             parts.next()?.parse::<u64>().ok()?,
             parts.next()?,
             parts.next().unwrap_or(""),
         );
         let mut args = rest.split(' ');
-        if g != self.generation {
-            match kind {
-                "snap" => self.tell_snap(args.nth(1)?.parse().ok()?, "quit"),
-                "run" => kill(args.nth(1)?.parse().ok()?),
-                _ => {}
-            }
-            return None;
-        }
-        let pdf = |kind, dir: &str| {
-            Some(Pdf {
-                generation: g,
-                kind,
-                first_changed: self.first_changed,
-                dir: dir.into(),
-                seed: self.seed_of.get(&g).copied().unwrap_or(0),
-            })
-        };
-        match kind {
+        Some(match kind {
             "snap" => {
                 let (page, sub, pid) = (
-                    args.next()?.parse::<u64>().ok()?,
-                    args.next()?.parse::<u64>().ok()?,
-                    args.next()?.parse::<i32>().ok()?,
+                    args.next()?.parse().ok()?,
+                    args.next()?.parse().ok()?,
+                    args.next()?.parse().ok()?,
                 );
-                let key = (page, sub);
-                if !self.keeps(key) {
-                    self.tell_snap(pid, "quit");
-                    return None;
-                }
-                self.drop_snap(key);
                 let mr = rest.splitn(4, ' ').nth(3).unwrap_or("");
-                let max_read: HashMap<PathBuf, usize> = mr
+                let read: Vec<(PathBuf, usize)> = mr
                     .split('\t')
                     .filter_map(|kv| kv.rsplit_once(':'))
                     .filter_map(|(f, n)| Some((self.canonical(f), n.parse().ok()?)))
                     .collect();
-                let max_read = max_read
+                let max_read = read
                     .into_iter()
                     .filter(|(f, _)| !f.starts_with(&self.run_dir))
                     .collect();
-                self.snaps.insert(
-                    key,
-                    Snap {
-                        pid,
-                        max_read,
-                        generation: g,
-                    },
-                );
-                if self.snaps.len() > self.max_snaps {
-                    self.stride *= 2;
-                    let odd: Vec<SnapKey> = self
-                        .snaps
-                        .keys()
-                        .filter(|k| !self.keeps(**k))
-                        .copied()
-                        .collect();
-                    odd.into_iter().for_each(|p| self.drop_snap(p));
+                Event::Snap {
+                    generation,
+                    page,
+                    sub,
+                    pid,
+                    max_read,
                 }
-                None
             }
-            "run" => {
-                self.awaiting = None;
-                self.running.push(args.nth(1)?.parse().ok()?);
-                None
-            }
-            "partial" => pdf(Kind::Partial, args.nth(1)?),
-            "done" => {
-                let p = pdf(Kind::Done, args.next()?);
-                self.delivered = true;
-                self.running.clear();
-                p
-            }
+            "run" => Event::Run {
+                generation,
+                pid: args.nth(1)?.parse().ok()?,
+            },
+            "partial" => Event::Partial {
+                generation,
+                dir: args.nth(1)?.into(),
+            },
+            "done" => Event::Done {
+                generation,
+                dir: args.next()?.into(),
+            },
             "error" => {
-                crate::log(&format!("gen {g} error: {rest}"));
-                None
+                crate::log(&format!("gen {generation} error: {rest}"));
+                return None;
             }
-            _ => None,
-        }
+            _ => return None,
+        })
     }
 
     /// Kills every process this engine started, directly or by forking.
     pub fn close(&mut self) {
+        self.sched.close();
         for g in self.groups.drain(..) {
             kill(-g);
         }

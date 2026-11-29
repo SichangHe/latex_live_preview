@@ -16,7 +16,8 @@ pieces
     - Lua API functions are declared by hand and resolved against LuaTeX at load time
     - found as `LTXP_NATIVE`, else next to the `ltxp` binary, else `../lib/ltxp/`
 - `engine/driver.lua`: loaded by `\directlua` before `\input{main}`
-- `ltxp/src/engine.rs`: gens and snapshots, owned by the server actor
+- `ltxp_core/src/sched.rs`: pure scheduler (which snapshot to resume, staleness, first changed page, thinning, watchdog); takes events/edits, returns `Action`s
+- `ltxp/src/engine.rs`: I/O shell that parses driver events, carries out `Action`s (FIFO writes, kills, spawning), owned by the server actor
 
 driver
 - `open_read_file`: reads whole files into memory (shadow copy first), serves lines

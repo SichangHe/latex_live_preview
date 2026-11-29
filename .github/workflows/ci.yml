@@ -4,6 +4,18 @@ on:
     branches: [main]
   workflow_dispatch:
 jobs:
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: simulation test
+        run: SIM_RUNS=30000 cargo test --release --locked -p ltxp_core
+      - name: Verus proofs
+        run: |
+          curl -fsSL -o verus.zip https://github.com/verus-lang/verus/releases/download/release/0.2026.11.22.1ce6a59/verus-0.2026.11.22.1ce6a59-x86-linux.zip
+          unzip -q verus.zip
+          rustup toolchain install 1.100.0 --profile minimal
+          cd ltxp_core && PATH="$PWD/../verus-x86-linux:$PATH" cargo-verus verus focus
   macos:
     runs-on: macos-latest
     steps:
@@ -17,6 +29,7 @@ jobs:
         run: |
           sudo /Library/TeX/texbin/tlmgr update --self
           sudo /Library/TeX/texbin/tlmgr install latexmk
+      - run: rustup target add wasm32-unknown-unknown
       - run: cargo clippy --release --locked -- -D warnings
       - run: cargo build --release --locked
       - name: warm up TeX caches

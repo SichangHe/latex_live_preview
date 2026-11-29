@@ -1,180 +1,17 @@
 //! SyncTeX queries refined to exact characters by letter matching; see `docs/sync.md`.
-//! `letters` and `best_split` mirror `viewer/match.js`.
+//! The matching itself is in `ltxp_core::text`, shared with the browser viewer.
+pub use ltxp_core::text::{MIN_MATCH, best_split, byte2pos, line_starts, pos2byte, source_letters};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use unicode_normalization::UnicodeNormalization;
 
 const WINDOW_LINES: usize = 6;
 const CONTEXT_CHARS: usize = 40;
 /// Below this fraction of context letters matched near the SyncTeX line, search the file.
 const MIN_FIT: f64 = 0.8;
-/// Fewest matching letters to trust a match; weaker matches are chance (`viewer/match.js`).
-pub const MIN_MATCH: usize = 12;
 /// A match elsewhere in the file must cover at least this fraction of the context letters,
 /// since SyncTeX's line is wrong there and nearby repeated phrases would otherwise win.
 const MIN_FAR_FIT: f64 = 0.5;
-
-/// Commands whose braced argument is not printed as text (keys, labels, paths, environment
-/// names). Commands named `*cite*` or `*ref` are treated the same.
-const HIDDEN_ARG: [&str; 15] = [
-    "label",
-    "begin",
-    "end",
-    "includegraphics",
-    "input",
-    "include",
-    "bibliography",
-    "bibliographystyle",
-    "usepackage",
-    "documentclass",
-    "href",
-    "hspace",
-    "vspace",
-    "setlength",
-    "addtolength",
-];
-
-/// Letters and digits of `text`, lowercased and decomposed, with each one's byte offset.
-/// With `tex`, comments, control-sequence names and arguments that are not printed (see
-/// `HIDDEN_ARG`) are skipped, so the letters resemble the typeset text.
-pub fn letters(text: &str, tex: bool) -> (Vec<char>, Vec<usize>) {
-    let (mut chars, mut idx) = (Vec::new(), Vec::new());
-    let cs: Vec<(usize, char)> = text.char_indices().collect();
-    let mut k = 0;
-    while k < cs.len() {
-        let (i, c) = cs[k];
-        k += 1;
-        if tex && c == '%' {
-            while k < cs.len() && cs[k].1 != '\n' {
-                k += 1;
-            }
-            continue;
-        }
-        if tex && c == '\\' {
-            let start = k;
-            while k < cs.len() && (cs[k].1.is_ascii_alphabetic() || cs[k].1 == '@') {
-                k += 1;
-            }
-            if k == start {
-                k += 1;
-                continue;
-            }
-            let name: String = cs[start..k].iter().map(|(_, c)| c).collect();
-            let name = name.trim_end_matches('*');
-            if HIDDEN_ARG.contains(&name) || name.contains("cite") || name.ends_with("ref") {
-                k = skip_args(&cs, k);
-            }
-            continue;
-        }
-        for d in c
-            .nfkd()
-            .flat_map(char::to_lowercase)
-            .filter(|d| d.is_alphanumeric())
-        {
-            chars.push(d);
-            idx.push(i);
-        }
-    }
-    (chars, idx)
-}
-
-/// Index after a command's `*`, optional `[...]` arguments and first `{...}` argument at `k`.
-fn skip_args(cs: &[(usize, char)], mut k: usize) -> usize {
-    let skip_space = |mut k: usize| {
-        while k < cs.len() && cs[k].1.is_whitespace() {
-            k += 1;
-        }
-        k
-    };
-    k = skip_space(k);
-    if cs.get(k).is_some_and(|c| c.1 == '*') {
-        k = skip_space(k + 1);
-    }
-    while cs.get(k).is_some_and(|c| c.1 == '[') {
-        k = skip_group(cs, k, '[', ']');
-        k = skip_space(k);
-    }
-    if cs.get(k).is_some_and(|c| c.1 == '{') {
-        k = skip_group(cs, k, '{', '}');
-    }
-    k
-}
-
-/// Index after the balanced group opening at `k`.
-fn skip_group(cs: &[(usize, char)], mut k: usize, open: char, close: char) -> usize {
-    let mut depth = 0;
-    while k < cs.len() {
-        match cs[k].1 {
-            '\\' => k += 1,
-            c if c == open => depth += 1,
-            c if c == close => {
-                depth -= 1;
-                if depth == 0 {
-                    return k + 1;
-                }
-            }
-            _ => {}
-        }
-        k += 1;
-    }
-    k
-}
-
-/// Position in `hay` best fitting `before`|`after`, scored by matched suffix of `before` plus
-/// matched prefix of `after`; ties go to the position nearest `prefer`. Returns (pos, score).
-pub fn best_split(hay: &[char], before: &[char], after: &[char], prefer: usize) -> (usize, usize) {
-    let mut best = (prefer, 0, false);
-    for p in 0..=hay.len() {
-        let a = before
-            .iter()
-            .rev()
-            .zip(hay[..p].iter().rev())
-            .take_while(|(x, y)| x == y)
-            .count();
-        let b = after
-            .iter()
-            .zip(&hay[p..])
-            .take_while(|(x, y)| x == y)
-            .count();
-        let score = a + b;
-        if !best.2
-            || score > best.1
-            || (score == best.1 && p.abs_diff(prefer) < best.0.abs_diff(prefer))
-        {
-            best = (p, score, true);
-        }
-    }
-    (best.0, best.1)
-}
-
-/// Byte offset of each line start.
-pub fn line_starts(text: &str) -> Vec<usize> {
-    std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-        .collect()
-}
-
-/// LSP position (UTF-16 column) to byte offset, clamped to the text.
-pub fn pos2byte(text: &str, starts: &[usize], line: usize, col16: usize) -> usize {
-    let Some(&s) = starts.get(line) else {
-        return text.len();
-    };
-    let mut units = 0;
-    for (i, c) in text[s..].char_indices() {
-        if units >= col16 || c == '\n' {
-            return s + i;
-        }
-        units += c.len_utf16();
-    }
-    text.len()
-}
-
-/// Byte offset to LSP (line, UTF-16 column).
-pub fn byte2pos(text: &str, starts: &[usize], off: usize) -> (usize, usize) {
-    let line = starts.partition_point(|&s| s <= off).saturating_sub(1);
-    (line, text[starts[line]..off].encode_utf16().count())
-}
 
 /// Runs `synctex` and splits its output into records, each starting at an `Output:` line.
 fn synctex(args: &[&str]) -> Vec<Vec<(String, String)>> {
@@ -231,7 +68,7 @@ pub fn inverse(
     let starts = line_starts(&text);
     let line = line.min(starts.len() - 1);
     let near = |lo: usize, hi: usize| {
-        let (hay, idx) = letters(&text[lo..hi], true);
+        let (hay, idx) = source_letters(&text[lo..hi]);
         let prefer = idx
             .iter()
             .position(|&i| lo + i >= starts[line])
@@ -295,7 +132,7 @@ pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -
     let off = pos2byte(text, &starts, line, col16);
     let lo = text.floor_char_boundary(off.saturating_sub(4 * CONTEXT_CHARS));
     let hi = text.ceil_char_boundary((off + 4 * CONTEXT_CHARS).min(text.len()));
-    let before: String = letters(&text[lo..off], true)
+    let before: String = source_letters(&text[lo..off])
         .0
         .into_iter()
         .rev()
@@ -304,7 +141,7 @@ pub fn forward(pdf: &Path, file: &Path, line: usize, col16: usize, text: &str) -
         .into_iter()
         .rev()
         .collect();
-    let after: String = letters(&text[off..hi], true)
+    let after: String = source_letters(&text[off..hi])
         .0
         .into_iter()
         .take(CONTEXT_CHARS)
