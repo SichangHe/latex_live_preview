@@ -48,3 +48,5 @@ macros (🧑 "Is it also possible that you can resolve macros? Or just ignore th
 - macros with arguments, or undefined ones: name ignored, arguments kept; what still mismatches falls to the anchoring above
 
 wrong file from SyncTeX: at boundaries between macro arguments (e.g. `\shagentdel{...}\shagentadd{...}`) SyncTeX can name an unrelated file; clicks also query points 30 and 80 pt to each side on the same line, and keep the candidate (file, line) whose source best matches the clicked letters
+
+SyncTeX into the TeX distribution: on some documents (e.g. ones loading TikZ fadings) SyncTeX maps whole pages to package code such as `pgflibraryfadings.code.tex`, even in a plain lualatex build. Clicks ignore answers in distribution files (`is_system_file`) and, if no project file is left, search the clicked letters across the project inputs; cursor sync without a SyncTeX record lets the viewer search all pages by letters.

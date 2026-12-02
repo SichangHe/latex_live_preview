@@ -636,6 +636,12 @@ impl Server {
             before: chars("before"),
             after: chars("after"),
             macros: p.macros.clone(),
+            files: p
+                .disk_text
+                .keys()
+                .cloned()
+                .chain([p.main_tex.clone()])
+                .collect(),
         };
         let (docs, tx) = (self.docs.clone(), self.tx.clone());
         std::thread::spawn(move || {

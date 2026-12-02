@@ -54,6 +54,15 @@ pub struct Click {
     pub after: Vec<char>,
     /// the document's argument-free text macros, expanded when reading source letters
     pub macros: std::sync::Arc<Macros>,
+    /// the project's own input files, searched when SyncTeX names none of them
+    pub files: Vec<PathBuf>,
+}
+
+/// Whether `file` belongs to the TeX distribution rather than the project. SyncTeX sometimes
+/// maps whole pages into package code (e.g. pgf's fading library); a click never belongs there.
+pub fn is_system_file(file: &Path) -> bool {
+    let s = file.to_string_lossy();
+    s.contains("/texmf") || s.contains("/texlive/") || s.contains("/TeX/")
 }
 
 // 🧑 "clicking on the preview would teleport. The editor cursor at exactly the correct spot, as opposed to teleporting nearby."
@@ -81,9 +90,20 @@ pub fn inverse(
         };
         let file = PathBuf::from(file);
         let cand = (file.canonicalize().unwrap_or(file), line.saturating_sub(1));
-        if !cands.contains(&cand) {
+        if !is_system_file(&cand.0) && !cands.contains(&cand) {
             cands.push(cand);
         }
+    }
+    // SyncTeX named only distribution files: the click's letters must find their own place
+    // among the project's files.
+    let fallback = cands.is_empty();
+    if fallback {
+        cands = c
+            .files
+            .iter()
+            .filter(|f| !is_system_file(f))
+            .map(|f| (f.clone(), 0))
+            .collect();
     }
     let first = cands.first()?.clone();
     let mut best: Option<(usize, PathBuf, usize, usize)> = None;
@@ -99,6 +119,7 @@ pub fn inverse(
     }
     match best {
         Some((_, f, l, col)) => Some((f, l, col)),
+        None if fallback => None,
         None => Some((first.0, first.1, 0)),
     }
 }
@@ -177,7 +198,12 @@ pub fn forward(
             })
         })
         .collect();
-    let first = records.first()?.clone();
+    // No SyncTeX record (it mapped this text into package code, e.g. pgf's fading library):
+    // the viewer finds the spot by its letters alone, starting from page 1.
+    let first = records
+        .first()
+        .cloned()
+        .unwrap_or_else(|| json!({ "page": 1, "box": { "x": 0, "y": 0, "w": 0, "h": 0 } }));
     let starts = line_starts(text);
     let off = pos2byte(text, &starts, line, col16);
     let lo = text.floor_char_boundary(off.saturating_sub(4 * CONTEXT_CHARS));

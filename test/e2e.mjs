@@ -123,7 +123,7 @@ for (let last = "", same = 0; same < 15; await sleep(200)) {
   same = s === last ? same + 1 : 0;
   last = s;
 }
-const editLine = lines.findIndex((l, i) => i > lines.length * 0.6 && /^[a-z]{3,} [a-z]/.test(l));
+const editLine = Math.max(0, lines.findIndex((l, i) => i > lines.length * 0.6 && /^[a-z]{3,} [a-z]/.test(l)), lines.findIndex((l) => /^[A-Za-z]{3,} [a-z]/.test(l)));
 lua(`vim.api.nvim_win_set_cursor(0, {${editLine + 1}, 0})`);
 await page.waitForFunction(() => document.querySelector(".marker"), null, { timeout: 10000 }).catch(() => fail("forward reveal before edit"));
 keys("Izz");
