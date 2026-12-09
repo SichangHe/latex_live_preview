@@ -3,3 +3,4 @@ target/
 test/templates/
 .vscode-test/
 *.vsix
+data/
