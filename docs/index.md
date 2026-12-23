@@ -10,6 +10,7 @@
 - uninstall (`ltxp/src/uninstall.rs`): `install.sh` records each file it installs, each line it adds and each editor extension in `~/.local/share/ltxp/manifest`; `ltxp uninstall` undoes them. Installs from before the manifest: default locations plus a scan for generated lazy.nvim specs, the Emacs loader line and the VS Code extension
 - release: `.github/workflows/release.yml` builds Linux and macOS (x86_64, aarch64) tarballs and `ltxp.vsix` on `v*` tags; `install.sh` installs the latest and sets up chosen editors
 - CI (`ci.yml`, macOS): equivalence in editor and disk modes; installs the latest release and compiles
+- documents: `git config core.hooksPath .githooks` once per clone; then `fmtm --staged` formats `docs/` before each commit
 - correctness (🧑 "simulation tests and Verus specs in place of unit tests")
     - `ltxp_core/tests/sim.rs`: seeded simulation of TeX processes, the event pipe, edits, crashing snapshots and a browser loading PDFs in any order; after each run settles, the newest PDF must equal a fresh layout and every viewer page must show it. `SIM_SEED=n` replays a run
     - `ltxp_core/tests/policy_sim.rs`: driver event lines (round trip, cut and corrupted lines), reruns for cross-references converging within the cap, shell-escape output never causing rebuild loops
