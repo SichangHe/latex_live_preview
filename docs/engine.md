@@ -3,68 +3,113 @@
 
 Terms: see `ubiquitous-language.md`.
 
-goal: edit → updated page in a browser in ~0.1–0.2 s, independent of document length
-- full compiles take seconds for long docs, so only pages from the edit on are recompiled
+goal: edit → updated page in a browser in ~0.1–0.2 s, independent of
+document length
+- full compiles take seconds for long docs, so only pages from the edit on
+    are recompiled
 
 why LuaLaTeX
 - Lua callbacks let us own file reading and hook page shipout
-- a native module loaded via `package.loadlib` (needs `--shell-escape`) gives `fork`
+- a native module loaded via `package.loadlib` (needs `--shell-escape`)
+    gives `fork`
 - Tectonic/XeTeX/pdfTeX have no such hooks
 
 pieces
-- `ltxpfork/` (Rust cdylib `libltxpfork.so`): fork with recorded fd offsets, detach, FIFO, `_exit`
-    - Lua API functions are declared by hand and resolved against LuaTeX at load time
-    - found as `LTXP_NATIVE`, else next to the `ltxp` binary, else `../lib/ltxp/`
+- `ltxpfork/` (Rust cdylib `libltxpfork.so`): fork with recorded fd offsets,
+    detach, FIFO, `_exit`
+    - Lua API functions are declared by hand and
+        resolved against LuaTeX at load time
+    - found as `LTXP_NATIVE`, else next to the `ltxp` binary, else
+        `../lib/ltxp/`
 - `engine/driver.lua`: loaded by `\directlua` before `\input{main}`
-- `ltxp_core/src/sched.rs`: pure scheduler (which snapshot to resume, staleness, first changed page, thinning, watchdog); takes events/edits, returns `Action`s
-- `ltxp/src/engine.rs`: I/O shell that parses driver events, carries out `Action`s (FIFO writes, kills, spawning), owned by the server actor
+- `ltxp_core/src/sched.rs`: pure scheduler (which snapshot to resume,
+    staleness, first changed page, thinning, watchdog); takes events/edits,
+    returns `Action`s
+- `ltxp/src/engine.rs`: I/O shell that parses driver events,
+    carries out `Action`s (FIFO writes, kills, spawning), owned by
+    the server actor
 
 driver
-- `open_read_file`: reads whole files into memory (shadow copy first), serves lines
+- `open_read_file`: reads whole files into memory (shadow copy first),
+    serves lines
     - records max-read per file
-    - resumed clones reload the content of still-open files and continue at the same line
-- snapshots are forked at three kinds of points, keyed (pages shipped, paragraphs since)
+    - resumed clones reload the content of still-open files and
+        continue at the same line
+- snapshots are forked at three kinds of points, keyed (pages shipped,
+    paragraphs since)
     - `begindocument/end` hook: key (0, 0), so page-1 edits skip the preamble
-    - `buildpage_filter` with `hmode_par` (a paragraph joined the page): only if ≥ `PAR_SNAP_GAP_S` (50 ms) since the last snapshot, so an edit mid-page resumes near it
-        - e.g. ACM sample page 1 typesets in ~390 ms, mostly loading fonts on first use; paragraph snapshots skip that
+    - `buildpage_filter` with `hmode_par` (a paragraph joined the page):
+        only if ≥ `PAR_SNAP_GAP_S` (50 ms) since the last snapshot, so
+        an edit mid-page resumes near it
+        - e.g.
+            ACM sample page 1 typesets in ~390 ms, mostly loading fonts on
+            first use; paragraph snapshots skip that
     - `finish_pdfpage`: after each page
-- `finish_pdfpage` also fires for form XObjects (`shippingout` false: embedded PDF figures, saved boxes); those are ignored, so page counts match PDF pages
-    - counting them made `first_changed` point past the edited page; the viewer then kept that page stale until a later full run
+- `finish_pdfpage` also fires for form XObjects (`shippingout` false:
+    embedded PDF figures, saved boxes); those are ignored, so
+    page counts match PDF pages
+    - counting them made `first_changed` point past the edited page;
+        the viewer then kept that page stale until a later full run
 - fork a finisher after a page if ≥ `FINISH_GAP_S` since the last one
 - finisher ends at the next `buildpage_filter` via `tex.finish`
     - calling it inside `finish_pdfpage` drops the page just shipped
-- `wrapup_run`: outputs are closed; emit `done`/`partial` then `_exit`, skipping ~30 ms teardown
-- clones stop Lua GC: a collection touches the whole inherited heap and forces copy-on-write of it
+- `wrapup_run`: outputs are closed; emit `done`/`partial` then `_exit`,
+    skipping ~30 ms teardown
+- clones stop Lua GC: a collection touches the whole inherited heap and
+    forces copy-on-write of it
 - events go to FIFO `ev` as `GEN KIND ...` lines
 
 output isolation
-- each TeX process works in its own output dir (its cwd), so outputs never collide
-    - cold gens start there; `TEXINPUTS` puts the output dir, then the project, first
-- detach: chdir into a new dir; copy every writable file's prefix (up to the offset recorded at fork, through a read handle opened before the fork) into it and dup it over the old fd
-    - names, offsets and read handles are taken at fork: the parent may later rename (`main.synctex(busy)`) or delete files
+- each TeX process works in its own output dir (its cwd), so
+    outputs never collide
+    - cold gens start there; `TEXINPUTS` puts the output dir, then
+        the project, first
+- detach: chdir into a new dir; copy every writable file's prefix (up to
+    the offset recorded at fork, through a read handle opened before the fork)
+    into it and dup it over the old fd
+    - names, offsets and read handles are taken at fork:
+        the parent may later rename (`main.synctex(busy)`) or delete files
     - works because TeX's outputs are append-only
-- the driver wraps `os.execute`/`io.popen`/... to `cd` into the project first, so shell-escape tools run and write there as in a normal build
+- the driver wraps `os.execute`/`io.popen`/...
+    to `cd` into the project first, so shell-escape tools run and
+    write there as in a normal build
 
 server-side engine
-- edit(file, line): resume the latest non-stale snapshot; drop stale ones after sending `go`
+- edit(file, line): resume the latest non-stale snapshot;
+    drop stale ones after sending `go`
     - none: cold gen
 - cold gens keep existing snapshots until their own replace them page by page
-- only events of the current gen count; older gens' snapshots are told to quit
-- snapshots ~5 MB each: above `LTXP_MAX_SNAPS` (400) drop paragraph snapshots and keep page ends of pages divisible by a doubling stride
-- latency check: `test/latency.mjs DIR MAIN EDIT LINE [N]` types keys through the real server (`LTXP_VIEWER=1`: until the browser shows them; `LTXP_DEBUG=1`: timestamped engine events)
+- only events of the current gen count; older gens' snapshots are told to
+    quit
+- snapshots ~5 MB each: above `LTXP_MAX_SNAPS` (400)
+    drop paragraph snapshots and keep page ends of pages divisible by
+    a doubling stride
+- latency check: `test/latency.mjs DIR MAIN EDIT LINE [N]` types keys through
+    the real server (`LTXP_VIEWER=1`: until the browser shows them;
+    `LTXP_DEBUG=1`: timestamped engine events)
 
 server (`ltxp/src/main.rs`): one actor thread owns all state
-- stdin (LSP), event FIFO, HTTP connections, timers, SyncTeX workers send it `Msg`s
-- SIGTERM/SIGHUP/SIGINT and stdin EOF kill all process groups and remove the run dir
-- auto rerun after `done` when aux files changed vs seed, at most `MAX_AUTO_RERUNS` in a row
+- stdin (LSP), event FIFO, HTTP connections, timers,
+    SyncTeX workers send it `Msg`s
+- SIGTERM/SIGHUP/SIGINT and stdin EOF kill all process groups and
+    remove the run dir
+- auto rerun after `done` when aux files changed vs seed,
+    at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this
 - diagnostics: `-file-line-error` lines of the done log
 - GC of old run dirs every 10 s
-- disk changes (`ltxp/src/watch.rs`): polls mtime+size every 300 ms under the project dir (non-hidden, depth ≤ 4, ≤ 512 dirs); portable to macOS
-    - only watched extensions; files open in the editor are skipped, since the editor buffer wins
-    - unchanged content (hash) is ignored, so tools rewriting identical files cause no loop
-    - TeX input → incremental edit from the first changed line; `.bib` → bibtex/biber rerun; other → cold gen seeded with the last done aux files
+- disk changes (`ltxp/src/watch.rs`):
+    polls mtime+size every 300 ms under the project dir (non-hidden, depth ≤ 4,
+    ≤ 512 dirs); portable to macOS
+    - only watched extensions; files open in the editor are skipped, since
+        the editor buffer wins
+    - unchanged content (hash) is ignored, so
+        tools rewriting identical files cause no loop
+    - TeX input → incremental edit from the first changed line; `.bib`
+        → bibtex/biber rerun; other → cold gen seeded with
+        the last done aux files
 
 measured (generated docs, this machine)
-- 256 pages: cold 5.5 s; edit at page 170 → partial PDF ~0.14 s; finisher's PDF close ~60 ms of that
+- 256 pages: cold 5.5 s; edit at page 170 → partial PDF ~0.14 s;
+    finisher's PDF close ~60 ms of that
 - keystroke → page on screen ~0.22 s through Neovim and Chromium
