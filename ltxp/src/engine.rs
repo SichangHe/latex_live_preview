@@ -131,6 +131,14 @@ impl Engine {
         std::mem::take(&mut self.new_inputs)
     }
 
+    /// Kills a run whose PID came through the event FIFO. The document can write there too, so only
+    /// processes of this engine die: not `-1`, which means every process of the user.
+    fn kill_run(&self, pid: i32) {
+        if pid > 1 && self.groups.contains(&unsafe { libc::getpgid(pid) }) {
+            kill(pid);
+        }
+    }
+
     fn tell_snap(&self, pid: i32, cmd: &str) {
         let fifo = self.run_dir.join(format!("snap-{pid}"));
         if let Ok(mut f) = fs::OpenOptions::new()
@@ -151,7 +159,7 @@ impl Engine {
             match a {
                 Action::Go { pid, generation } => self.tell_snap(pid, &format!("go {generation}")),
                 Action::Quit { pid } => self.tell_snap(pid, "quit"),
-                Action::Kill { pid } => kill(pid),
+                Action::Kill { pid } => self.kill_run(pid),
                 Action::StartCold {
                     generation,
                     seed_dir,

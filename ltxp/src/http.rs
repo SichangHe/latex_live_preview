@@ -54,8 +54,12 @@ const GUEST_HOST: &str = "ltxp.invalid";
 /// no web guests.
 pub fn guest_dir() -> Option<&'static std::path::Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| PathBuf::from(std::env::var_os("LTXP_GUEST_DIR")?).canonicalize().ok())
-        .as_deref()
+    DIR.get_or_init(|| {
+        PathBuf::from(std::env::var_os("LTXP_GUEST_DIR")?)
+            .canonicalize()
+            .ok()
+    })
+    .as_deref()
 }
 
 pub fn reply_json(mut stream: TcpStream, body: &serde_json::Value) {

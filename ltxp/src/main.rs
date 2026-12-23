@@ -66,6 +66,8 @@ pub enum Msg {
 }
 
 pub fn log(m: &str) {
+    // Parts come from the document or a guest; escape codes could take over the terminal.
+    let m = m.replace(|c: char| c.is_control() && c != '\n' && c != '\t', " ");
     eprintln!("[ltxp] {m}");
 }
 
