@@ -97,7 +97,7 @@ Templates written for pdfLaTeX only (rare; e.g. using `\pdfpagewidth` directly) 
 
 1. Every participant installs it and picks their editors:
     ```sh
-    curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/live-multi-editor/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh
     ```
 2. The owner of the project runs this in the project folder, and keeps it running:
     ```sh
@@ -111,7 +111,7 @@ Templates written for pdfLaTeX only (rare; e.g. using `\pdfpagewidth` directly) 
 4. Everyone opens files from their shared folder in their editor, and starts their own preview (step 3).
 5. Git: the sharer keeps the repository. Collaborators run `teamtypev git status`, `teamtypev git add FILE` and `teamtypev git commit -m "MESSAGE"`, which run in the sharer's repository. Alternatively, they run `source .teamtypev/activate` before starting their editor and then use plain `git`.
 
-Details: [TeamTypeV getting started](https://github.com/SichangHe/TeamTypeV/blob/live-multi-editor/book/src/getting-started.md).
+Details: [TeamTypeV getting started](https://github.com/SichangHe/TeamTypeV/blob/main/book/src/getting-started.md).
 
 **Check**: text typed in one editor appears in the other's editor.
 
