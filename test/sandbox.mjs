@@ -86,7 +86,7 @@ const runDir = () => join(runs, readdirSync(runs)[0]);
 async function followLinks(name, env) {
   const victimFile = join(root, `${name}-mine.txt`);
   writeFileSync(victimFile, "MINE");
-  const paper = project(name, String.raw`Hello. \label{a}\ref{a} \input{part}\directlua{dofile(os.getenv("LTXP_PROJECT").."/links.lua")}`, true);
+  const paper = project(`links-${name}`, String.raw`Hello. \label{a}\ref{a} \input{part}\directlua{dofile(os.getenv("LTXP_PROJECT").."/links.lua")}`, true);
   const part = join(paper, "part.tex");
   writeFileSync(part, "Part.\n");
   const links = [
