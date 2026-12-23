@@ -62,6 +62,17 @@ pub fn guest_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
+/// Differs between runs of ltxp.
+fn run_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        format!("{}-{}", now.as_nanos(), std::process::id())
+    })
+}
+
 pub fn reply_json(mut stream: TcpStream, body: &serde_json::Value) {
     let headers = [("content-type", "application/json".to_string())];
     let _ = respond(&mut stream, "200 OK", &headers, body.to_string().as_bytes());
@@ -165,6 +176,11 @@ fn handle(
             s,
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\n\r\n"
         )?;
+        if guest {
+            // A guest's page outlives this ltxp: it starts over when another one, whose generations
+            // count from 1 again, answers in its place.
+            write!(s, "data: {}\n\n", serde_json::json!({ "type": "run", "id": run_id() }))?;
+        }
         let _ = tx.send(Msg::Sse(s));
         return Ok(());
     }
