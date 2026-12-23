@@ -46,6 +46,23 @@ const ASSETS: [(&str, &str, &[u8]); 8] = [
     ),
 ];
 
+/// `Host` of requests that web guests send through a tunnel. No DNS name ends in `.invalid`, so no
+/// web page can make a browser send it here.
+const GUEST_HOST: &str = "ltxp.invalid";
+
+/// The shared folder that web guests may ask about, from `LTXP_GUEST_DIR`; without it there are
+/// no web guests.
+pub fn guest_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| PathBuf::from(std::env::var_os("LTXP_GUEST_DIR")?).canonicalize().ok())
+        .as_deref()
+}
+
+pub fn reply_json(mut stream: TcpStream, body: &serde_json::Value) {
+    let headers = [("content-type", "application/json".to_string())];
+    let _ = respond(&mut stream, "200 OK", &headers, body.to_string().as_bytes());
+}
+
 pub fn serve(listener: TcpListener, run_dir: PathBuf, tx: Sender<Msg>) {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     std::thread::spawn(move || {
@@ -133,7 +150,9 @@ fn handle(
     let mut r = BufReader::new(stream.try_clone()?);
     let req = parse(&mut r)?;
     let mut s = stream;
-    if req.host != format!("127.0.0.1:{port}") && req.host != format!("localhost:{port}") {
+    let guest = req.host == GUEST_HOST && guest_dir().is_some();
+    let local = req.host == format!("127.0.0.1:{port}") || req.host == format!("localhost:{port}");
+    if !guest && !local {
         return respond(&mut s, "403 Forbidden", &[], b"");
     }
     let path = req.path.split('?').next().unwrap_or("");
@@ -143,6 +162,15 @@ fn handle(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\n\r\n"
         )?;
         let _ = tx.send(Msg::Sse(s));
+        return Ok(());
+    }
+    if guest && req.method == "POST" {
+        let msg = match (path, serde_json::from_slice(&req.body)) {
+            ("/locate", Ok(v)) => Msg::Locate(v, s),
+            ("/find", Ok(v)) => Msg::Find(v, s),
+            _ => return respond(&mut s, "404 Not Found", &[], b""),
+        };
+        let _ = tx.send(msg);
         return Ok(());
     }
     if path == "/click" && req.method == "POST" {

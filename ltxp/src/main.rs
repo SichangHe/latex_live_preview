@@ -59,6 +59,10 @@ pub enum Msg {
     BibDone(u64, PathBuf),
     Jump(PathBuf, usize, usize),
     Reveal(u64, Value),
+    /// A web guest's click; the source position goes back to that guest alone.
+    Locate(Value, TcpStream),
+    /// A web guest's cursor; the spot in the PDF goes back to that guest alone.
+    Find(Value, TcpStream),
 }
 
 pub fn log(m: &str) {
@@ -320,6 +324,8 @@ impl Server {
                 }
             }
             Msg::Click(v) => self.on_click(&v),
+            Msg::Locate(v, stream) => self.on_locate(&v, stream),
+            Msg::Find(v, stream) => self.on_find(&v, stream),
             Msg::Fs(path) => self.on_fs(path),
             Msg::Tick => self.gc_runs(),
             Msg::Watchdog(g) => {
@@ -355,7 +361,9 @@ impl Server {
         let root = main_tex
             .parent()
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-        let base = if Path::new("/dev/shm").is_dir() {
+        let base = if let Some(base) = std::env::var_os("LTXP_RUN_BASE") {
+            base.into()
+        } else if Path::new("/dev/shm").is_dir() {
             PathBuf::from("/dev/shm")
         } else {
             std::env::temp_dir()
@@ -470,7 +478,12 @@ impl Server {
                 let _ = p.watch_extra.send(bib);
             }
         }
-        let errors = log_errors(&pdf.dir.join("main.log"));
+        let mut errors = log_errors(&pdf.dir.join("main.log"));
+        // Web guests see file names, not where the shared folder is on this computer.
+        if let Some(shared) = http::guest_dir() {
+            let prefix = format!("{}/", shared.display());
+            errors = errors.iter().map(|e| e.replace(&prefix, "")).collect();
+        }
         let no_pdf = !pdf.dir.join("main.pdf").is_file();
         p.errors = json!({ "type": "errors", "messages": errors, "noPdf": no_pdf });
         p.broadcast(&p.errors.clone());
@@ -599,7 +612,52 @@ impl Server {
 
     /// Viewer click: jump the editor to the exact source character.
     fn on_click(&mut self, v: &Value) {
-        let Some(p) = &self.project else { return };
+        let Some(click) = self.click(v) else { return };
+        let (docs, tx) = (self.docs.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            if let Some((f, l, c)) = sync::inverse(&click, |f| read_text(&docs, f)) {
+                let _ = tx.send(Msg::Jump(f, l, c));
+            }
+        });
+    }
+
+    fn on_locate(&self, v: &Value, stream: TcpStream) {
+        let (Some(click), Some(shared)) = (self.click(v), http::guest_dir()) else {
+            return http::reply_json(stream, &Value::Null);
+        };
+        let docs = self.docs.clone();
+        std::thread::spawn(move || {
+            let found = sync::inverse(&click, |f| read_text(&docs, f)).and_then(|(f, l, c)| {
+                let file = f.strip_prefix(shared).ok()?.to_str()?.to_owned();
+                Some(json!({ "file": file, "line": l, "character": c }))
+            });
+            http::reply_json(stream, &found.unwrap_or(Value::Null));
+        });
+    }
+
+    fn on_find(&self, v: &Value, stream: TcpStream) {
+        let query = (|| {
+            let shared = http::guest_dir()?;
+            let file = shared.join(v["file"].as_str()?).canonicalize().ok()?;
+            let pdf = self.project.as_ref()?.shown()?.dir.join("main.pdf");
+            let macros = self.project.as_ref()?.macros.clone();
+            let text = read_text(&self.docs, file.strip_prefix(shared).ok().map(|_| &file)?)?;
+            Some((pdf, file, text, macros))
+        })();
+        let Some((pdf, file, text, macros)) = query else {
+            return http::reply_json(stream, &Value::Null);
+        };
+        let at = |k: &str| v[k].as_u64().unwrap_or(0) as usize;
+        let (line, col) = (at("line"), at("character"));
+        std::thread::spawn(move || {
+            let found = sync::forward(&pdf, &file, line, col, &text, &macros);
+            http::reply_json(stream, &found.unwrap_or(Value::Null));
+        });
+    }
+
+    /// What `sync::inverse` needs to know about a click in the viewer.
+    fn click(&self, v: &Value) -> Option<sync::Click> {
+        let p = self.project.as_ref()?;
         let url = v["url"].as_str().unwrap_or("");
         let dir = p.run_dir.join(
             Path::new(url)
@@ -621,14 +679,15 @@ impl Server {
                     d.dir.clone()
                 }
                 _ => {
-                    return log(&format!(
+                    log(&format!(
                         "click on {url}: its PDF is gone and no done PDF of its generation exists"
                     ));
+                    return None;
                 }
             }
         };
         let chars = |k: &str| v[k].as_str().unwrap_or("").chars().collect();
-        let click = sync::Click {
+        Some(sync::Click {
             pdf: dir.join("main.pdf"),
             page: v["page"].as_u64().unwrap_or(1),
             x: v["x"].as_f64().unwrap_or(0.0),
@@ -642,13 +701,7 @@ impl Server {
                 .cloned()
                 .chain([p.main_tex.clone()])
                 .collect(),
-        };
-        let (docs, tx) = (self.docs.clone(), self.tx.clone());
-        std::thread::spawn(move || {
-            if let Some((f, l, c)) = sync::inverse(&click, |f| read_text(&docs, f)) {
-                let _ = tx.send(Msg::Jump(f, l, c));
-            }
-        });
+        })
     }
 
     /// Editor cursor: show the exact spot in the viewer.
