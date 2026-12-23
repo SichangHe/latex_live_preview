@@ -70,8 +70,12 @@ while (!viewerUrl) {
 let latestDone = null;
 let lastEventMs = Date.now();
 http.get(new URL("/events", viewerUrl), (res) => {
-  res.on("data", (c) => {
-    for (const m of c.toString().matchAll(/^data: (.*)$/gm)) {
+  let pending = "";
+  res.setEncoding("utf8").on("data", (c) => {
+    // A chunk may end inside an event.
+    const events = (pending + c).split("\n\n");
+    pending = events.pop();
+    for (const m of events.join("\n").matchAll(/^data: (.*)$/gm)) {
       const msg = JSON.parse(m[1]);
       if (msg.type !== "pdf") continue;
       lastEventMs = Date.now();

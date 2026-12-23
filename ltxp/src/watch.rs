@@ -1,6 +1,7 @@
 //! Project directory watching by polling, so changes made outside the editor recompile. Polling
 //! is portable (Linux, macOS) and copes with new directories and atomic renames alike.
 use crate::Msg;
+use crate::sandbox::{SHARED_MARK, shared_root};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -10,9 +11,14 @@ const POLL: Duration = Duration::from_millis(300);
 const MAX_DIRS: usize = 512;
 const MAX_DEPTH: usize = 4;
 
-/// Modification time and size of every non-hidden file under `root` passing `want`.
+/// Modification time and size of every non-hidden file under `root` passing `want`, and the marks
+/// of shared folders, whose time and size stay the same.
 fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u64)> {
     let mut files = HashMap::new();
+    let mark = (SystemTime::UNIX_EPOCH, 0);
+    if let Some(shared) = shared_root(root) {
+        files.insert(shared.join(SHARED_MARK), mark);
+    }
     let (mut stack, mut n_dirs) = (vec![(root.to_path_buf(), 0)], 0);
     while let Some((dir, depth)) = stack.pop() {
         n_dirs += 1;
@@ -21,6 +27,9 @@ fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u
         }
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             if e.file_name().as_encoded_bytes().starts_with(b".") {
+                if e.file_name() == SHARED_MARK && e.path().is_dir() {
+                    files.insert(e.path(), mark);
+                }
                 continue;
             }
             let Ok(meta) = e.metadata() else { continue };
@@ -43,6 +52,7 @@ fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u
 }
 
 /// Sends `Msg::Fs(path)` for each file under `root` passing `want` that appears or changes,
+/// for the mark of each shared folder there or above, also those that exist already,
 /// and for each changing file received on `extra` (inputs outside `root`, e.g. `../x.tex`).
 pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
@@ -58,6 +68,7 @@ pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, t
             files
         };
         let mut seen = scan_all(&extras);
+        seen.retain(|path, _| !path.ends_with(SHARED_MARK));
         loop {
             std::thread::sleep(POLL);
             for p in extra.try_iter() {

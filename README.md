@@ -42,12 +42,13 @@ Viewer keys: `+`, `-` and `0` zoom.
 ## Environment
 
 - `LTXP_PORT`: viewer port (default: random)
+- `LTXP_SANDBOX`, `LTXP_SANDBOX_READ`, `LTXP_SANDBOX_WRITE`: see `docs/sandbox.md`
 - `LTXP_MAX_SNAPS`: saved process copies to keep (default 400, about 5 MB each)
 
 ## Limits
 
 - LuaLaTeX only. Templates that use pdfTeX-only primitives show the same errors as running `lualatex` on them yourself.
-- `--shell-escape` is always on, so only open documents you trust.
+- `--shell-escape` is always on, so only open documents you trust. In a folder shared through TeamTypeV, LaTeX runs locked in (Linux 6.7 or later); elsewhere such a folder does not compile unless you set `LTXP_SANDBOX=off`. See `docs/sandbox.md`.
 - Clicks inside math land at the start of the source line.
 
 ## License

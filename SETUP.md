@@ -115,6 +115,8 @@ Details: [TeamTypeV getting started](https://github.com/SichangHe/TeamTypeV/blob
 
 **Check**: text typed in one editor appears in the other's editor.
 
+In a shared folder, ltxp locks LaTeX in, since a co-author's text could otherwise run any command on your computer. This needs Linux 6.7 or later. On macOS and older Linux, a shared folder does not compile; if you trust everyone who can edit, start your editor with the environment variable `LTXP_SANDBOX=off`. Details: [docs/sandbox.md](docs/sandbox.md).
+
 ## Troubleshooting
 
 - Preview blank, or "no PDF": read the error at the top of the preview, or open the LaTeX log (step 3).

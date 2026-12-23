@@ -196,7 +196,8 @@ fn handle(
         // from 1 again, answers in its place. The run dir's name holds the time it was made.
         let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
         let run = json!({ "type": "run", "id": run });
-        write!(s, "data: {run}\n\n")?;
+        // In one write: `write!` on a socket sends JSON piece by piece.
+        s.write_all(format!("data: {run}\n\n").as_bytes())?;
         let _ = tx.send(Msg::Sse(s));
         return Ok(());
     }

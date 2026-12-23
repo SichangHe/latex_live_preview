@@ -5,11 +5,12 @@
 //! ltxp would follow when it copies, serves or overwrites files there.
 
 use std::ffi::OsString;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The folder TeamTypeV keeps in a shared folder. It never syncs, so no co-author can remove it.
-const SHARED_MARK: &str = ".teamtypev";
+pub const SHARED_MARK: &str = ".teamtypev";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -37,14 +38,59 @@ pub fn shared_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// What must be locked for documents in `dir` now: the folder that LaTeX may read.
-pub fn needed(dir: &Path) -> Option<PathBuf> {
-    let shared = shared_root(dir);
-    match mode(std::env::var("LTXP_SANDBOX").ok().as_deref()) {
-        Mode::Off => None,
-        Mode::Auto => shared,
-        Mode::On => Some(shared.unwrap_or_else(|| dir.to_path_buf())),
+const MAX_DIRS: usize = 512;
+const MAX_DEPTH: usize = 4;
+
+/// Shared folders that `dir` holds or links to, e.g. only `sections/` of a paper is shared.
+fn shared_below(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let (mut todo, mut n_dirs) = (
+        std::collections::VecDeque::from([(dir.to_path_buf(), 0)]),
+        0,
+    );
+    while let Some((dir, depth)) = todo.pop_front() {
+        n_dirs += 1;
+        if n_dirs > MAX_DIRS {
+            break;
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_symlink() {
+                let target = path.canonicalize().ok();
+                found.extend(target.and_then(|target| shared_root(&target)));
+            } else if kind.is_dir() && entry.file_name() == SHARED_MARK {
+                found.push(dir.clone());
+            } else if kind.is_dir()
+                && depth < MAX_DEPTH
+                && !entry.file_name().as_encoded_bytes().starts_with(b".")
+            {
+                todo.push_back((path, depth + 1));
+            }
+        }
     }
+    found
+}
+
+/// What must be locked for documents in `dir` now: the folders that LaTeX may read, none if no
+/// lock is needed. `shared` are shared folders already known to be in use.
+/// `thorough` also looks below `dir`, which is too slow for every message.
+pub fn needed(dir: &Path, shared: &[PathBuf], thorough: bool) -> Vec<PathBuf> {
+    let mode = mode(std::env::var("LTXP_SANDBOX").ok().as_deref());
+    if mode == Mode::Off {
+        return vec![];
+    }
+    let mut readable = shared.to_vec();
+    readable.extend(shared_root(dir));
+    if thorough {
+        readable.extend(shared_below(dir));
+    }
+    if mode == Mode::On || !readable.is_empty() {
+        readable.push(dir.to_path_buf());
+    }
+    readable
 }
 
 fn setting(name: &str) -> Vec<PathBuf> {
@@ -110,22 +156,31 @@ impl Inside {
 
 /// Collects what to leave open. Runs before the lock, since it starts programs and makes folders.
 pub fn plan(
-    readable: &Path,
+    readable: &[PathBuf],
+    root: &Path,
     run_dir: &Path,
     native: &Path,
     lualatex: &Path,
 ) -> std::io::Result<(Access, Inside)> {
-    // TeX's font cache holds Lua code that every later LaTeX runs, so locked runs get their own.
+    // TeX's font cache holds Lua code that every later LaTeX runs, so locked runs get their own,
+    // one for each shared folder: else one paper's co-authors could read another paper through it.
+    let mut hasher = DefaultHasher::new();
+    shared_root(root)
+        .as_deref()
+        .unwrap_or(root)
+        .hash(&mut hasher);
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
         .ok_or_else(|| std::io::Error::other("no home folder"))?
-        .join("ltxp/locked-texmf-var");
+        .join("ltxp/locked-texmf-var")
+        .join(format!("{:016x}", hasher.finish()));
     std::fs::create_dir_all(&cache)?;
     let tmp = run_dir.join("tmp");
     std::fs::create_dir_all(&tmp)?;
 
-    let mut read = vec![readable.to_path_buf(), native.to_path_buf()];
+    let mut read = readable.to_vec();
+    read.push(native.to_path_buf());
     read.extend(tex_root(lualatex));
     for variable in ["TEXMFHOME", "TEXMFCONFIG", "TEXMFLOCAL"] {
         read.extend(kpsewhich(variable));
@@ -170,7 +225,10 @@ pub fn lock(_: &Access) -> Result<(), String> {
 /// Locks this thread for good. Threads and programs started before stay as they were.
 #[cfg(target_os = "linux")]
 pub fn lock(access: &Access) -> Result<(), String> {
-    linux::lock(access).map_err(|error| format!("it needs Linux 6.7 or later ({error})"))
+    linux::lock(access).map_err(|error| {
+        crate::log(&format!("cannot lock: {error}"));
+        "it needs Linux 6.7 or later with Landlock on (see the log)".into()
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -242,10 +300,35 @@ mod linux {
             libc::SYS_keyctl,
             libc::SYS_add_key,
             libc::SYS_request_key,
+            // Memory and queues of the user's other programs, which are not files.
+            libc::SYS_shmget,
+            libc::SYS_shmat,
+            libc::SYS_shmctl,
+            libc::SYS_semget,
+            libc::SYS_semop,
+            libc::SYS_semtimedop,
+            libc::SYS_semctl,
+            libc::SYS_msgget,
+            libc::SYS_msgsnd,
+            libc::SYS_msgrcv,
+            libc::SYS_msgctl,
+            libc::SYS_mq_open,
+            libc::SYS_mq_unlink,
         ]
         .map(|call| (call, vec![]))
         .into();
         calls.insert(libc::SYS_kill, vec![everyone]);
+        let second = |values: &[u32]| {
+            let rule = |value: &u32| {
+                SeccompRule::new(vec![argument(1, SeccompCmpOp::Eq, u64::from(*value))?])
+            };
+            values.iter().map(rule).collect::<Result<Vec<_>, _>>()
+        };
+        // A pipe can have the kernel send any signal to any process of the user:
+        // F_SETOWN, F_SETSIG, F_SETOWN_EX; and by `ioctl` FIOSETOWN, SIOCSPGRP.
+        calls.insert(libc::SYS_fcntl, second(&[8, 10, 15])?);
+        // TIOCSTI and TIOCLINUX type into the terminal that ltxp was started from.
+        calls.insert(libc::SYS_ioctl, second(&[0x8901, 0x8902, 0x5412, 0x541c])?);
         forbid(calls)
     }
 
@@ -327,6 +410,25 @@ mod tests {
         assert_eq!(shared_root(&paper), None);
         std::fs::create_dir(root.join(SHARED_MARK)).unwrap();
         assert_eq!(shared_root(&paper), Some(root.clone()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_shared_folders_below_and_behind_links() {
+        let root = std::env::temp_dir().join(format!("ltxp-below-{}", std::process::id()));
+        let root = {
+            std::fs::create_dir_all(&root).unwrap();
+            root.canonicalize().unwrap()
+        };
+        let (paper, other) = (root.join("paper"), root.join("other"));
+        std::fs::create_dir_all(paper.join("sections").join(SHARED_MARK)).unwrap();
+        std::fs::create_dir_all(other.join(SHARED_MARK)).unwrap();
+        std::fs::create_dir_all(other.join("figures")).unwrap();
+        assert_eq!(shared_below(&paper), [paper.join("sections")]);
+        std::os::unix::fs::symlink(other.join("figures"), paper.join("figures")).unwrap();
+        let mut found = shared_below(&paper);
+        found.sort();
+        assert_eq!(found, [other, paper.join("sections")]);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

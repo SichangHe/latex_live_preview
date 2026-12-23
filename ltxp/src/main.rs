@@ -58,7 +58,8 @@ pub enum Msg {
     Fs(PathBuf),
     Tick,
     Watchdog(u64),
-    BibDone(u64, PathBuf),
+    /// `Engine::id`, generation, run's folder
+    BibDone(u64, u64, PathBuf),
     Jump(PathBuf, usize, usize),
     Reveal(u64, Value),
     /// A web guest's click; the source position goes back to that guest alone.
@@ -162,6 +163,7 @@ fn main() {
         reveal_seq: 0,
         outside: outside(),
         locked: None,
+        shared: vec![],
         inside: sandbox::Inside::default(),
         refused: None,
     };
@@ -299,8 +301,10 @@ struct Server {
     /// themselves pass `initializationOptions.openBrowser = false`
     open_browser: bool,
     outside: Sender<Outside>,
-    /// the folder that documents may read, once this thread is locked
-    locked: Option<PathBuf>,
+    /// the folders that documents may read, once this thread is locked
+    locked: Option<Vec<PathBuf>>,
+    /// shared folders that the project uses, besides one that holds it
+    shared: Vec<PathBuf>,
     inside: sandbox::Inside,
     /// why nothing compiles: a lock is needed and does not work
     refused: Option<String>,
@@ -347,7 +351,11 @@ impl Server {
                     return; // from a preview that ended
                 }
                 let pdf = p.engine.on_event(&line);
-                for f in p.engine.take_new_inputs() {
+                let inputs = p.engine.take_new_inputs();
+                // A paper can take in a file from a shared folder beside it.
+                let shared = |f: &PathBuf| sandbox::shared_root(&f.canonicalize().ok()?);
+                let shared: Vec<_> = inputs.iter().filter_map(shared).collect();
+                for f in inputs {
                     if !f.starts_with(&p.root) && !f.to_string_lossy().contains("/texmf") {
                         let _ = p.watch_extra.send(f.clone());
                     }
@@ -358,6 +366,7 @@ impl Server {
                 if let Some(pdf) = pdf {
                     self.on_pdf(pdf);
                 }
+                self.found_shared(shared);
             }
             Msg::Sse(mut s) => {
                 let Some(p) = &mut self.project else { return };
@@ -383,6 +392,9 @@ impl Server {
             Msg::Click(v) => self.on_click(&v),
             Msg::Locate(v, stream) => self.on_locate(&v, stream),
             Msg::Find(v, stream) => self.on_find(&v, stream),
+            Msg::Fs(path) if path.ends_with(sandbox::SHARED_MARK) => {
+                self.found_shared(path.parent().map(Path::to_path_buf).into_iter().collect());
+            }
             Msg::Fs(path) => self.on_fs(path),
             Msg::Tick => self.gc_runs(),
             Msg::Watchdog(g) => {
@@ -390,8 +402,9 @@ impl Server {
                     p.engine.on_watchdog(g);
                 }
             }
-            Msg::BibDone(g, dir) => {
+            Msg::BibDone(id, g, dir) => {
                 if let Some(p) = &mut self.project
+                    && p.engine.id == id
                     && p.engine.generation() == g
                 {
                     p.engine.cold(Some(&dir));
@@ -414,6 +427,13 @@ impl Server {
         }
     }
 
+    fn found_shared(&mut self, folders: Vec<PathBuf>) {
+        if self.locked.is_none() && !folders.is_empty() {
+            self.shared.extend(folders);
+            self.lock_if_shared();
+        }
+    }
+
     /// Locks ltxp as soon as the project's folder is shared, before anything a co-author wrote
     /// can compile, and compiles anew in a run dir that nothing unlocked has touched.
     fn lock_if_shared(&mut self) {
@@ -421,7 +441,7 @@ impl Server {
             return;
         }
         let Some(p) = &mut self.project else { return };
-        if sandbox::needed(&p.root).is_none() {
+        if sandbox::needed(&p.root, &self.shared, false).is_empty() {
             return;
         }
         let main_tex = p.main_tex.clone();
@@ -454,19 +474,24 @@ impl Server {
     /// Locks this thread if documents in `root` need it.
     fn lock(&mut self, root: &Path, run_dir: &Path) {
         if let Some(locked) = &self.locked {
-            if !root.starts_with(locked) {
+            if !locked.iter().any(|folder| root.starts_with(folder)) {
                 self.refused = Some(format!(
                     "ltxp is locked to {}; restart it for another folder",
-                    locked.display()
+                    locked
+                        .iter()
+                        .map(|folder| folder.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
             return;
         }
-        let Some(readable) = sandbox::needed(root) else {
+        let readable = sandbox::needed(root, &self.shared, true);
+        if readable.is_empty() {
             return;
-        };
+        }
         let lualatex = which("lualatex").unwrap_or_default();
-        let result = sandbox::plan(&readable, run_dir, &self.native, &lualatex)
+        let result = sandbox::plan(&readable, root, run_dir, &self.native, &lualatex)
             .map_err(|error| error.to_string())
             .and_then(|(access, inside)| sandbox::lock(&access).map(|()| inside));
         match result {
@@ -694,7 +719,8 @@ impl Server {
             Rerun::BibThenCold => p.auto_reruns += 1,
         }
         let bib = if bib == Bib::Biber { "biber" } else { "bibtex" };
-        let (inside, tx, generation, dir, root) = (
+        let (id, inside, tx, generation, dir, root) = (
+            p.engine.id,
             self.inside.clone(),
             self.tx.clone(),
             p.engine.generation(),
@@ -719,7 +745,7 @@ impl Server {
                 .env("BIBINPUTS", &inputs)
                 .env("BSTINPUTS", &inputs)
                 .output();
-            let _ = tx.send(Msg::BibDone(generation, dir));
+            let _ = tx.send(Msg::BibDone(id, generation, dir));
         });
     }
 
