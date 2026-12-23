@@ -5,6 +5,7 @@
 mod engine;
 mod http;
 mod lsp;
+mod sandbox;
 mod sync;
 mod uninstall;
 mod watch;
@@ -49,7 +50,8 @@ env: LTXP_PORT (viewer port, default random), LTXP_MAX_SNAPS (default 400)";
 pub enum Msg {
     Lsp(Value),
     Quit,
-    Ev(String),
+    /// an event line, and the `Engine::id` it belongs to
+    Ev(u64, String),
     Sse(TcpStream),
     Click(Value),
     /// a project file appeared or changed on disk
@@ -63,6 +65,44 @@ pub enum Msg {
     Locate(Value, TcpStream),
     /// A web guest's cursor; the spot in the PDF goes back to that guest alone.
     Find(Value, TcpStream),
+}
+
+/// What must happen outside the lock, on a thread started before it.
+enum Outside {
+    Open(String),
+    RemoveAll(PathBuf),
+    /// Removes an empty folder, and answers when it is done.
+    Remove(PathBuf, Sender<()>),
+}
+
+fn outside() -> Sender<Outside> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for ask in rx {
+            match ask {
+                Outside::Open(url) => {
+                    let opener = if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    };
+                    let _ = Command::new(opener)
+                        .arg(&url)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                Outside::RemoveAll(dir) => {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                Outside::Remove(dir, done) => {
+                    let _ = std::fs::remove_dir(dir);
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    tx
 }
 
 pub fn log(m: &str) {
@@ -120,6 +160,10 @@ fn main() {
         project: None,
         next_id: 1,
         reveal_seq: 0,
+        outside: outside(),
+        locked: None,
+        inside: sandbox::Inside::default(),
+        refused: None,
     };
     if let Some(f) = arg {
         let Ok(main) = std::fs::canonicalize(&f) else {
@@ -187,6 +231,7 @@ fn handle_signals(tx: Sender<Msg>) {
 struct Project {
     /// viewer address
     url: String,
+    stop: Option<http::Stop>,
     /// TeX inputs outside `root` for the watcher to poll
     watch_extra: Sender<PathBuf>,
     /// `.bib` files outside `root` already sent to the watcher
@@ -253,6 +298,12 @@ struct Server {
     /// ask the editor to open the viewer when a project starts; clients that open it
     /// themselves pass `initializationOptions.openBrowser = false`
     open_browser: bool,
+    outside: Sender<Outside>,
+    /// the folder that documents may read, once this thread is locked
+    locked: Option<PathBuf>,
+    inside: sandbox::Inside,
+    /// why nothing compiles: a lock is needed and does not work
+    refused: Option<String>,
 }
 
 impl Server {
@@ -277,10 +328,11 @@ impl Server {
     }
 
     fn handle(&mut self, msg: Msg) {
+        self.lock_if_shared();
         match msg {
             Msg::Lsp(v) => self.on_lsp(v),
             Msg::Quit => self.quit(),
-            Msg::Ev(line) => {
+            Msg::Ev(id, line) => {
                 if std::env::var_os("LTXP_DEBUG").is_some() {
                     let ms = SystemTime::now()
                         .duration_since(SystemTime::UNIX_EPOCH)
@@ -291,6 +343,9 @@ impl Server {
                     ));
                 }
                 let Some(p) = &mut self.project else { return };
+                if p.engine.id != id {
+                    return; // from a preview that ended
+                }
                 let pdf = p.engine.on_event(&line);
                 for f in p.engine.take_new_inputs() {
                     if !f.starts_with(&p.root) && !f.to_string_lossy().contains("/texmf") {
@@ -359,7 +414,81 @@ impl Server {
         }
     }
 
+    /// Locks ltxp as soon as the project's folder is shared, before anything a co-author wrote
+    /// can compile, and compiles anew in a run dir that nothing unlocked has touched.
+    fn lock_if_shared(&mut self) {
+        if self.locked.is_some() || self.refused.is_some() {
+            return;
+        }
+        let Some(p) = &mut self.project else { return };
+        if sandbox::needed(&p.root).is_none() {
+            return;
+        }
+        let main_tex = p.main_tex.clone();
+        let port = p.url.trim_end_matches('/').rsplit(':').next();
+        let port = port.and_then(|port| port.parse().ok());
+        p.engine.close();
+        for client in &p.clients {
+            let _ = client.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(stop) = p.stop.take() {
+            stop.stop();
+        }
+        let old = p.run_dir.clone();
+        self.project = None;
+        self.show_message(
+            3,
+            "ltxp: this folder is shared, so LaTeX now runs locked in",
+        );
+        self.start_project_on(main_tex, port);
+        // `remove_dir_all` removes links, not what they lead to.
+        let _ = self.outside.send(Outside::RemoveAll(old));
+    }
+
+    fn remove_empty(&self, dir: PathBuf) {
+        let (done, wait) = channel();
+        let _ = self.outside.send(Outside::Remove(dir, done));
+        let _ = wait.recv_timeout(Duration::from_secs(1));
+    }
+
+    /// Locks this thread if documents in `root` need it.
+    fn lock(&mut self, root: &Path, run_dir: &Path) {
+        if let Some(locked) = &self.locked {
+            if !root.starts_with(locked) {
+                self.refused = Some(format!(
+                    "ltxp is locked to {}; restart it for another folder",
+                    locked.display()
+                ));
+            }
+            return;
+        }
+        let Some(readable) = sandbox::needed(root) else {
+            return;
+        };
+        let lualatex = which("lualatex").unwrap_or_default();
+        let result = sandbox::plan(&readable, run_dir, &self.native, &lualatex)
+            .map_err(|error| error.to_string())
+            .and_then(|(access, inside)| sandbox::lock(&access).map(|()| inside));
+        match result {
+            Ok(inside) => {
+                self.inside = inside;
+                self.locked = Some(readable);
+            }
+            Err(error) => {
+                self.refused = Some(format!(
+                    "ltxp does not compile this shared folder: co-authors' LaTeX could run any command here, and locking it in failed: {error}. If you trust everyone who can edit, start your editor with LTXP_SANDBOX=off"
+                ));
+            }
+        }
+    }
+
     fn start_project(&mut self, main_tex: PathBuf) {
+        self.start_project_on(main_tex, None);
+    }
+
+    /// Starts the preview, on `port` if given and else on `LTXP_PORT` or any free one.
+    fn start_project_on(&mut self, main_tex: PathBuf, port: Option<u16>) {
+        let again = port.is_some();
         let root = main_tex
             .parent()
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
@@ -377,11 +506,19 @@ impl Server {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_micros())
         ));
-        let port = std::env::var("LTXP_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
+        let port = port
+            .or_else(|| std::env::var("LTXP_PORT").ok()?.parse().ok())
             .unwrap_or(0);
-        let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        // The previous preview may need a moment to let go of the port.
+        let bind = || TcpListener::bind(("127.0.0.1", port));
+        let listener = (0..if again { 20 } else { 0 })
+            .find_map(|_| {
+                bind()
+                    .inspect_err(|_| std::thread::sleep(Duration::from_millis(50)))
+                    .ok()
+            })
+            .map_or_else(bind, Ok);
+        let listener = match listener {
             Ok(l) => l,
             Err(e) => return log(&format!("cannot listen on port {port}: {e}")),
         };
@@ -389,10 +526,13 @@ impl Server {
             return log(&format!("cannot create {}: {e}", run_dir.display()));
         }
         let run_dir = std::fs::canonicalize(&run_dir).unwrap_or(run_dir);
+        // From here on this thread, and all threads and programs it starts, may be locked.
+        self.lock(&root, &run_dir);
         let engine = match Engine::new(
             main_tex.clone(),
             run_dir.clone(),
             self.native.clone(),
+            self.inside.clone(),
             self.tx.clone(),
         ) {
             Ok(e) => e,
@@ -402,11 +542,15 @@ impl Server {
             "http://127.0.0.1:{}/",
             listener.local_addr().map_or(0, |a| a.port())
         );
-        http::serve(listener, run_dir.clone(), self.tx.clone());
+        let stop = match http::serve(listener, run_dir.clone(), self.tx.clone()) {
+            Ok(stop) => stop,
+            Err(e) => return log(&format!("cannot serve the preview: {e}")),
+        };
         let (watch_tx, watch_rx) = channel();
         watch::spawn(root.clone(), watched, watch_rx, self.tx.clone());
         let mut p = Project {
             url: url.clone(),
+            stop: Some(stop),
             watch_extra: watch_tx,
             watched_bibs: HashSet::new(),
             errors: Value::Null,
@@ -426,8 +570,16 @@ impl Server {
         for (f, t) in &self.docs {
             p.engine.write_shadow(f, t);
         }
-        p.engine.cold(None);
+        if let Some(why) = &self.refused {
+            p.engine.stop();
+            p.errors = json!({ "type": "errors", "messages": [why], "noPdf": true });
+        } else {
+            p.engine.cold(None);
+        }
         self.project = Some(p);
+        if let Some(why) = self.refused.clone() {
+            self.show_message(1, &why);
+        }
         log(&format!("viewer at {url}"));
         if which("lualatex").is_none() {
             self.show_message(
@@ -435,7 +587,9 @@ impl Server {
                 "ltxp: lualatex not found in PATH; install TeX Live (MacTeX on macOS) or fix PATH",
             );
         }
-        if self.lsp {
+        if again {
+            // The page that is open connects again by itself.
+        } else if self.lsp {
             if self.open_browser {
                 self.show_message(3, &format!("ltxp preview: {url}"));
                 self.request(
@@ -444,16 +598,7 @@ impl Server {
                 );
             }
         } else {
-            let opener = if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            };
-            let _ = Command::new(opener)
-                .arg(&url)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let _ = self.outside.send(Outside::Open(url));
         }
     }
 
@@ -549,7 +694,8 @@ impl Server {
             Rerun::BibThenCold => p.auto_reruns += 1,
         }
         let bib = if bib == Bib::Biber { "biber" } else { "bibtex" };
-        let (tx, generation, dir, root) = (
+        let (inside, tx, generation, dir, root) = (
+            self.inside.clone(),
             self.tx.clone(),
             p.engine.generation(),
             pdf.dir.clone(),
@@ -561,6 +707,7 @@ impl Server {
             // bibtex runs in the project dir like a normal build, so `\bibliography{../refs}`
             // resolves there, and writes `main.bbl` next to the run's `main.aux`.
             let mut cmd = Command::new(bib);
+            inside.prepare(&mut cmd);
             if bib == "bibtex" {
                 cmd.arg(dir.join("main"))
                     .current_dir(&root)
@@ -651,8 +798,9 @@ impl Server {
         };
         let at = |k: &str| v[k].as_u64().unwrap_or(0) as usize;
         let (line, col) = (at("line"), at("character"));
+        let inside = self.inside.clone();
         std::thread::spawn(move || {
-            let found = sync::forward(&pdf, &file, line, col, &text, &macros);
+            let found = sync::forward(&pdf, &file, line, col, &text, &macros, &inside);
             http::reply_json(stream, &found.unwrap_or(Value::Null));
         });
     }
@@ -703,6 +851,7 @@ impl Server {
                 .cloned()
                 .chain([p.main_tex.clone()])
                 .collect(),
+            inside: self.inside.clone(),
         })
     }
 
@@ -725,14 +874,14 @@ impl Server {
             pos["character"].as_u64().unwrap_or(0) as usize,
         );
         self.reveal_seq += 1;
-        let (seq, tx) = (self.reveal_seq, self.tx.clone());
+        let (seq, tx, inside) = (self.reveal_seq, self.tx.clone(), self.inside.clone());
         let macros = self
             .project
             .as_ref()
             .map(|p| p.macros.clone())
             .unwrap_or_default();
-        std::thread::spawn(
-            move || match sync::forward(&pdf, &file, line, col, &text, &macros) {
+        std::thread::spawn(move || {
+            match sync::forward(&pdf, &file, line, col, &text, &macros, &inside) {
                 Some(mut v) => {
                     v["type"] = "reveal".into();
                     let _ = tx.send(Msg::Reveal(seq, v));
@@ -743,8 +892,8 @@ impl Server {
                     line + 1,
                     pdf.display()
                 )),
-            },
-        );
+            }
+        });
     }
 
     /// An editor buffer changed from 0-based `first_line` on.
@@ -897,7 +1046,12 @@ impl Server {
     fn quit(&mut self) {
         if let Some(p) = &mut self.project {
             p.engine.close();
-            let _ = std::fs::remove_dir_all(&p.run_dir);
+            let run_dir = p.run_dir.clone();
+            // The lock allows emptying the folder but not removing it from its parent.
+            let _ = std::fs::remove_dir_all(&run_dir);
+            if self.locked.is_some() {
+                self.remove_empty(run_dir);
+            }
         }
         std::process::exit(0);
     }

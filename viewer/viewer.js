@@ -368,9 +368,14 @@ addEventListener("resize", () => {
 const es = new EventSource("/events");
 es.onopen = () => (statusEl.textContent = "connected");
 es.onerror = () => (statusEl.textContent = "disconnected");
+let run;
 es.onmessage = (e) => {
   const msg = JSON.parse(e.data);
-  if (msg.type === "pdf") load(msg);
+  if (msg.type === "run") {
+    // Another preview answers here now and counts its PDFs from 1; ours would hide them.
+    if (run && run !== msg.id) location.reload();
+    run = msg.id;
+  } else if (msg.type === "pdf") load(msg);
   else if (msg.type === "reveal") reveal(msg);
   else if (msg.type === "errors") showErrors(msg);
 };

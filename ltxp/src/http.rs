@@ -1,11 +1,16 @@
 //! Viewer HTTP server on 127.0.0.1: embedded assets, run-dir PDFs with range requests, the SSE
 //! stream and click posts. Each connection gets a thread; state changes go to the actor.
 use crate::Msg;
+use serde_json::json;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 const ASSETS: [(&str, &str, &[u8]); 8] = [
     ("/", "text/html", include_bytes!("../../viewer/index.html")),
@@ -62,32 +67,43 @@ pub fn guest_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
-/// Differs between runs of ltxp.
-fn run_id() -> &'static str {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        format!("{}-{}", now.as_nanos(), std::process::id())
-    })
-}
-
 pub fn reply_json(mut stream: TcpStream, body: &serde_json::Value) {
     let headers = [("content-type", "application/json".to_string())];
     let _ = respond(&mut stream, "200 OK", &headers, body.to_string().as_bytes());
 }
 
-pub fn serve(listener: TcpListener, run_dir: PathBuf, tx: Sender<Msg>) {
+/// Ends `serve` and frees the port.
+pub struct Stop(TcpListener, Arc<AtomicBool>);
+
+impl Stop {
+    pub fn stop(self) {
+        self.1.store(true, Ordering::SeqCst);
+        // Wakes the thread that waits in `accept`.
+        let address = self.0.local_addr();
+        unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
+        if let Ok(address) = address {
+            let _ = TcpStream::connect_timeout(&address, Duration::from_millis(200));
+        }
+    }
+}
+
+pub fn serve(listener: TcpListener, run_dir: PathBuf, tx: Sender<Msg>) -> std::io::Result<Stop> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = Stop(listener.try_clone()?, stopped.clone());
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        for stream in listener.incoming() {
+            if stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(stream) = stream else { continue };
             let (run_dir, tx) = (run_dir.clone(), tx.clone());
             std::thread::spawn(move || {
                 let _ = handle(stream, port, &run_dir, &tx);
             });
         }
     });
+    Ok(stop)
 }
 
 struct Req {
@@ -176,11 +192,11 @@ fn handle(
             s,
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\n\r\n"
         )?;
-        if guest {
-            // A guest's page outlives this ltxp: it starts over when another one, whose generations
-            // count from 1 again, answers in its place.
-            write!(s, "data: {}\n\n", serde_json::json!({ "type": "run", "id": run_id() }))?;
-        }
+        // A page outlives this preview: it starts over when another one, whose generations count
+        // from 1 again, answers in its place. The run dir's name holds the time it was made.
+        let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
+        let run = json!({ "type": "run", "id": run });
+        write!(s, "data: {run}\n\n")?;
         let _ = tx.send(Msg::Sse(s));
         return Ok(());
     }

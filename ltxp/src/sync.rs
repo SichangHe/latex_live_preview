@@ -1,5 +1,6 @@
 //! SyncTeX queries refined to exact characters by letter matching; see `docs/sync.md`.
 //! The matching itself is in `ltxp_core::text`, shared with the browser viewer.
+use crate::sandbox::Inside;
 pub use ltxp_core::text::{
     ANCHOR_DIST, MIN_MATCH, Macros, anchored_split, byte2pos, collect_macros, line_starts,
     pos2byte, source_letters,
@@ -21,8 +22,10 @@ const MIN_FIT: f64 = 0.8;
 const MIN_FAR_FIT: f64 = 0.5;
 
 /// Runs `synctex` and splits its output into records, each starting at an `Output:` line.
-fn synctex(args: &[&str]) -> Vec<Vec<(String, String)>> {
-    let Ok(out) = Command::new("synctex").args(args).output() else {
+fn synctex(inside: &Inside, args: &[&str]) -> Vec<Vec<(String, String)>> {
+    let mut command = Command::new("synctex");
+    inside.prepare(&mut command);
+    let Ok(out) = command.args(args).output() else {
         return vec![];
     };
     let mut recs: Vec<Vec<(String, String)>> = Vec::new();
@@ -56,6 +59,7 @@ pub struct Click {
     pub macros: std::sync::Arc<Macros>,
     /// the project's own input files, searched when SyncTeX names none of them
     pub files: Vec<PathBuf>,
+    pub inside: Inside,
 }
 
 /// Whether `file` belongs to the TeX distribution rather than the project. SyncTeX sometimes
@@ -76,11 +80,14 @@ pub fn inverse(
     // whose source text matches the clicked text best. The click point's own answer wins ties.
     let mut cands: Vec<(PathBuf, usize)> = vec![];
     for dx in [0.0, -30.0, 30.0, -80.0, 80.0] {
-        let recs = synctex(&[
-            "edit",
-            "-o",
-            &format!("{}:{}:{}:{}", c.page, c.x + dx, c.y, c.pdf.display()),
-        ]);
+        let recs = synctex(
+            &c.inside,
+            &[
+                "edit",
+                "-o",
+                &format!("{}:{}:{}:{}", c.page, c.x + dx, c.y, c.pdf.display()),
+            ],
+        );
         let Some(rec) = recs.first() else { continue };
         let (Some(file), Some(line)) = (
             field(rec, "Input"),
@@ -176,14 +183,18 @@ pub fn forward(
     col16: usize,
     text: &str,
     macros: &Macros,
+    inside: &Inside,
 ) -> Option<Value> {
-    let recs = synctex(&[
-        "view",
-        "-i",
-        &format!("{}:{}:{}", line + 1, col16 + 1, file.display()),
-        "-o",
-        &pdf.display().to_string(),
-    ]);
+    let recs = synctex(
+        inside,
+        &[
+            "view",
+            "-i",
+            &format!("{}:{}:{}", line + 1, col16 + 1, file.display()),
+            "-o",
+            &pdf.display().to_string(),
+        ],
+    );
     let records: Vec<Value> = recs
         .iter()
         .map(|rec| {

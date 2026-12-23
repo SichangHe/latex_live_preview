@@ -1,5 +1,6 @@
 //! LuaLaTeX generations and their snapshots; see `docs/engine.md`.
 use crate::Msg;
+use crate::sandbox::Inside;
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -8,6 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -34,6 +36,8 @@ pub struct Pdf {
 
 /// Runs TeX processes as `ltxp_core::sched::Scheduler` decides.
 pub struct Engine {
+    /// tells its events from those of engines before it
+    pub id: u64,
     main_tex: PathBuf,
     run_dir: PathBuf,
     native: PathBuf,
@@ -44,6 +48,9 @@ pub struct Engine {
     /// canonical path of each raw path TeX reported
     canonical: HashMap<String, PathBuf>,
     new_inputs: Vec<PathBuf>,
+    inside: Inside,
+    /// must not compile any more
+    stopped: bool,
 }
 
 /// Hash of the aux files (`.aux`, `.bbl`, `.toc`, ...) in `dir`.
@@ -77,6 +84,7 @@ impl Engine {
         main_tex: PathBuf,
         run_dir: PathBuf,
         native: PathBuf,
+        inside: Inside,
         tx: Sender<Msg>,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(run_dir.join("shadow"))?;
@@ -88,10 +96,12 @@ impl Engine {
             return Err(std::io::Error::last_os_error());
         }
         let f = fs::OpenOptions::new().read(true).write(true).open(&ev)?;
+        static IDS: AtomicU64 = AtomicU64::new(0);
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
         let etx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if etx.send(Msg::Ev(line)).is_err() {
+                if etx.send(Msg::Ev(id, line)).is_err() {
                     return;
                 }
             }
@@ -101,6 +111,7 @@ impl Engine {
             .and_then(|v| v.parse().ok())
             .unwrap_or(400);
         Ok(Self {
+            id,
             main_tex,
             run_dir,
             native,
@@ -109,6 +120,8 @@ impl Engine {
             groups: vec![],
             canonical: HashMap::new(),
             new_inputs: vec![],
+            inside,
+            stopped: false,
         })
     }
 
@@ -186,6 +199,9 @@ impl Engine {
 
     /// Starts a fresh TeX process for `generation`.
     fn start(&mut self, generation: u64, seed_dir: Option<&Path>) {
+        if self.stopped {
+            return;
+        }
         let dir = self.run_dir.join(format!("g{generation}"));
         if let Err(e) = fs::create_dir(&dir) {
             return crate::log(&format!("gen {generation}: {e}"));
@@ -210,7 +226,9 @@ impl Engine {
             project.display(),
             std::env::var("TEXINPUTS").unwrap_or_default()
         );
-        let spawned = Command::new("lualatex")
+        let mut command = Command::new("lualatex");
+        self.inside.prepare(&mut command);
+        let spawned = command
             .args([
                 "--shell-escape",
                 "-synctex=-1",
@@ -339,6 +357,12 @@ impl Engine {
             }
             RawEvent::Event(Event::Done { generation, dir }) => Event::Done { generation, dir },
         })
+    }
+
+    /// Ends all compiling for good; what was compiled stays.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        self.close();
     }
 
     /// Kills every process this engine started, directly or by forking.

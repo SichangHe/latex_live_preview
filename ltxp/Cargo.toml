@@ -9,3 +9,7 @@ license.workspace = true
 ltxp_core = { path = "../ltxp_core" }
 libc = "0.2"
 serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+seccompiler = "0.5"
