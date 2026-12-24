@@ -2,6 +2,7 @@
 //! `docs/engine.md`. The few Lua C API functions used are resolved against LuaTeX's own Lua
 //! when the library is loaded.
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::os::unix::ffi::OsStrExt;
 
 #[allow(non_camel_case_types)]
 type lua_State = std::ffi::c_void;
@@ -196,6 +197,18 @@ unsafe extern "C" fn l_exit(l: *mut lua_State) -> c_int {
     unsafe { libc::_exit(luaL_checkinteger(l, 1) as c_int) }
 }
 
+/// `realpath(path)`: `path` without `..` and symlinks, or nil if there is no such file.
+unsafe extern "C" fn l_realpath(l: *mut lua_State) -> c_int {
+    unsafe {
+        let path = std::ffi::OsStr::from_bytes(arg_str(l, 1).to_bytes());
+        match std::fs::canonicalize(path) {
+            Ok(p) => push_str(l, p.as_os_str().as_bytes()),
+            Err(_) => lua_pushnil(l),
+        }
+    }
+    1
+}
+
 /// `reap()`: collects exited children without blocking.
 unsafe extern "C" fn l_reap(_l: *mut lua_State) -> c_int {
     while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
@@ -211,7 +224,7 @@ unsafe extern "C" fn l_getpid(l: *mut lua_State) -> c_int {
 /// Called by Lua's `package.loadlib` with a valid state.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaopen_ltxpfork(l: *mut lua_State) -> c_int {
-    let fns: [(&CStr, LuaFn); 7] = [
+    let fns: [(&CStr, LuaFn); 8] = [
         (c"fork", l_fork),
         (c"detach", l_detach),
         (c"readline", l_readline),
@@ -219,6 +232,7 @@ pub unsafe extern "C" fn luaopen_ltxpfork(l: *mut lua_State) -> c_int {
         (c"exit", l_exit),
         (c"reap", l_reap),
         (c"getpid", l_getpid),
+        (c"realpath", l_realpath),
     ];
     unsafe {
         lua_createtable(l, 0, fns.len() as c_int);

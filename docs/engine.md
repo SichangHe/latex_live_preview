@@ -32,6 +32,8 @@ pieces
 driver
 - `open_read_file`: reads whole files into memory (shadow copy first),
     serves lines
+    - shadows are found by real path, as TeX may name a file through `..` or
+        a symlink
     - records max-read per file
     - resumed clones reload the content of still-open files and
         continue at the same line

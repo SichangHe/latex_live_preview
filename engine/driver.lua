@@ -35,7 +35,8 @@ end
 local max_read = {}
 
 local function read_lines(path)
-  local f = io.open(shadow .. path, "rb") or io.open(path, "rb")
+  -- The server names shadows by real path; TeX may ask through `..` or a symlink.
+  local f = io.open(shadow .. (F.realpath(path) or path), "rb") or io.open(path, "rb")
   if not f then return nil end
   local s = f:read("a")
   f:close()
