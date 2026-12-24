@@ -68,6 +68,7 @@ output isolation
         the project, first
     - `\include{chapters/x}` writes `chapters/x.aux`: `find_write_file`
         makes the sub-folders, and seeding, seed hashes and detach keep them
+- a clone or finisher whose detach fails (full disk) exits at once
 - detach: chdir into a new dir; copy every writable file's prefix (up to
     the offset recorded at fork, through a read handle opened before the fork)
     into it and dup it over the old fd

@@ -124,7 +124,11 @@ local exit_msg = "done " .. lfs.currentdir()
 local function become(dir, msg)
   lfs.mkdir(dir)
   local err = F.detach(dir)
-  if err then emit("error", "detach", err) end
+  if err then
+    -- Outputs not yet redirected are still the parent's: writing on would corrupt them.
+    emit("error", "detach", err)
+    F.exit(1)
+  end
   exit_msg = msg
 end
 

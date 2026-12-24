@@ -410,6 +410,24 @@ CASES.clickAfterAccent = async () => {
   if (l !== 2 || character !== line.length) throw new Error(`jumped to ${l}:${character}`);
 };
 
+/** A clone that cannot get its own output files does not write into its snapshot's. */
+CASES.detachFailure = async () => {
+  const p = new Preview({ "main.tex": tex("alphaword") });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  await p.settled();
+  const [, generation] = /out\/g(\d+)\//.exec(p.viewer.done.url);
+  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
+  // a folder where the next clone wants its log file, standing in for a full disk
+  fs.mkdirSync(path.join(run, `g${Number(generation) + 1}`, "main.log"), { recursive: true });
+  const log = path.join(run, `g${generation}`, "main.log");
+  const before = fs.readFileSync(log, "latin1");
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await p.shows(null, "bravoword");
+  if (fs.readFileSync(log, "latin1") !== before) throw new Error("the failed clone wrote into an earlier log");
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {
