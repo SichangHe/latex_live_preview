@@ -44,8 +44,12 @@ async function openPreview() {
     }
     client = new LanguageClient("ltxp", "ltxp", { command, args: [] }, {
       documentSelector: TEX.map((language) => ({ scheme: "file", language })),
-      // other open files may belong to other papers
-      initializationOptions: { openBrowser: false, preview: editor.document.uri.toString() },
+      initializationOptions: {
+        openBrowser: false,
+        // Other open files may belong to other papers. The server never sees an unsaved
+        // (untitled:) file, and would wait for it forever.
+        preview: editor.document.uri.scheme === "file" ? editor.document.uri.toString() : undefined,
+      },
     });
     try {
       await client.start();
