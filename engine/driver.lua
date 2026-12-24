@@ -55,6 +55,12 @@ io.open = function(name, mode, ...)
   return orig_open(name, mode, ...)
 end
 
+local orig_output = io.output
+io.output = function(file, ...)
+  if type(file) == "string" then unshare(file) end
+  return orig_output(file, ...)
+end
+
 local orig_popen = io.popen
 io.popen = function(cmd, ...)
   return orig_popen(type(cmd) == "string" and cd_project .. cmd or cmd, ...)

@@ -203,9 +203,9 @@ class Preview {
     return (await until(method, () => this.messages.find((m) => m.id === id && !m.method))).result;
   }
 
-  async shows(what, ok) {
+  async shows(what, ok, ms) {
     await until("the preview server", () => this.viewer);
-    return this.viewer.shows(what, ok);
+    return this.viewer.shows(what, ok, ms);
   }
 
   async stop() {
@@ -444,6 +444,21 @@ CASES.largeOutputFile = async () => {
   if (n_processes < 8 || memory > 12 * SIZE) throw new Error(`${n_processes} processes take ${memory / MIB} MiB`);
 };
 
+/** A large file of the output folder can be rewritten with `io.output` in a resumed run. */
+CASES.largeOutputRewritten = async () => {
+  const MIB = 1 << 20;
+  const write = (open, size) => `\\directlua{local f = assert(${open}) f:write(string.rep("x", ${size})) f:close()}`;
+  const readBack = `\\directlua{tex.sprint("size" .. lfs.attributes("big.dat", "size"))}`;
+  const paragraphs = Array.from({ length: 12 }, (_, i) => `\\directlua{local t = os.clock() while os.clock() - t < 0.07 do end}paragraph ${i}.`);
+  const p = new Preview({ "main.tex": tex(`${write('io.open("big.dat", "w")', 5 * MIB)}\n\n${paragraphs.join("\n\n")}\n\n\\directlua{if not pcall(io.output, "big.dat") then ${mark("denied")} end}${write('io.open("big.dat", "w")', 6 * MIB)}${readBack}`) });
+  p.open("main.tex");
+  await p.shows(null, `size${6 * MIB}`);
+  await p.settled();
+  p.editLine("main.tex", 2 + 2 + 2 * (paragraphs.length - 1), paragraphs.at(-1), "changedword.");
+  await p.shows(null, (t) => t.includes("changedword") && t.includes(`size${6 * MIB}`));
+  if (fs.existsSync(p.path(".denied"))) throw new Error("io.output could not open the file");
+};
+
 /** `\\include`d chapters in sub-folders compile, with their references and citations. */
 CASES.includeSubfolder = async () => {
   const main = tex("See section~\\ref{sec:two}.\n\\include{chapters/one}\n\\include{chapters/deep/two}\n\\bibliographystyle{plain}\n\\bibliography{refs}");
@@ -602,6 +617,34 @@ CASES.editDuringBibtex = async () => {
     slow.stop();
   }
 };
+
+/** A bibtex that never exits is killed, and what waited for it still arrives. */
+CASES.hungBibtex = async () => {
+  const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, "bibtex")).find((f) => fs.existsSync(f));
+  // hangs the first time only
+  const hung = new Folder({});
+  fs.writeFileSync(hung.path("bibtex"), `#!/bin/sh\nif [ ! -e '${hung.path("pid")}' ]; then echo $$ > '${hung.path("pid")}'; exec sleep 600; fi\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  let pid;
+  try {
+    const p = new Preview({ "main.tex": tex(cited), "refs.bib": bibEntry("Oldtitle") }, { env: { PATH: `${hung.dir}${path.delimiter}${process.env.PATH}` } });
+    p.open("main.tex");
+    pid = Number(await until("bibtex to start", () => fs.existsSync(hung.path("pid")) && fs.readFileSync(hung.path("pid"), "utf8").trim()));
+    p.write("refs.bib", bibEntry("Newtitle"));
+    await p.shows("the new title", (t) => t.includes("Newtitle"), 120_000 + WAIT_MS);
+    await until("the hung bibtex to be gone", () => !alive(pid));
+  } finally {
+    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+    hung.stop();
+  }
+};
+
+function alive(pid) {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
