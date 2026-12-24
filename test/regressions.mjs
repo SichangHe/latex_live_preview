@@ -69,6 +69,7 @@ class Viewer {
           const msg = JSON.parse(line.slice(6));
           if (msg.type === "pdf" && msg.kind === "done") this.done = msg;
           if (msg.type === "errors") this.errors = msg;
+          if (msg.type === "reveal") this.reveal = msg;
         }
       });
     });
@@ -106,7 +107,7 @@ class Viewer {
 class Preview {
   static all = [];
 
-  constructor(files, { disk, env = {} } = {}) {
+  constructor(files, { disk, env = {}, preview } = {}) {
     Preview.all.push(this);
     this.folder = new Folder(files);
     this.dir = this.folder.dir;
@@ -136,7 +137,7 @@ class Preview {
       }
     });
     if (!disk) {
-      this.send({ id: ++this.id, method: "initialize", params: { capabilities: {}, initializationOptions: { openBrowser: false } } });
+      this.send({ id: ++this.id, method: "initialize", params: { capabilities: {}, initializationOptions: { openBrowser: false, preview: preview && this.uri(preview) } } });
       this.send({ method: "initialized", params: {} });
     }
   }
@@ -662,6 +663,46 @@ CASES.commandLineMain = async () => {
     "other.tex": tex("the main result"),
   }, { disk: "main.tex" });
   await own.shows(null, "ownword");
+};
+
+/** The editor names the paper to preview, though it opens a file of another paper first, and
+ * learns when a file is of another paper than the one shown. */
+CASES.namedPaper = async () => {
+  const files = { "a.tex": tex("alphaword"), "b.tex": tex("bravoword") };
+  const p = new Preview(files, { preview: "b.tex" });
+  p.open("a.tex");
+  p.open("b.tex");
+  await p.shows(null, "bravoword");
+  const ask = (rel) => p.request("workspace/executeCommand", { command: "ltxp.previewUrl", arguments: [p.uri(rel)] });
+  const other = await ask("a.tex");
+  if (!other.otherMain?.endsWith("/a.tex") || !other.main?.endsWith("/b.tex")) throw new Error(JSON.stringify(other));
+  if (!(await ask("b.tex")).url) throw new Error("no URL for the paper shown");
+};
+
+/** After the end of a text, the mark belongs to that text, not to the next paragraph. */
+CASES.cursorAtEnd = async () => {
+  const lines = ["Alphaword bravoword charlieword.", "", "Deltaword $x$.", "", "Echoword~\\cite{key}.", "", "Foxtrotword next"];
+  const p = new Preview({ "main.tex": tex(lines.join("\n")) });
+  p.open("main.tex");
+  await p.shows(null, "Foxtrotword");
+  const first = p.read("main.tex").split("\n").indexOf(lines[0]);
+  const end = async (line, character) => {
+    p.viewer.reveal = null;
+    p.send({ method: "ltxp/cursor", params: { textDocument: { uri: p.uri("main.tex") }, position: { line: first + line, character } } });
+    return (await until("a mark", () => p.viewer.reveal)).end;
+  };
+  for (const [line, character, want] of [
+    [0, lines[0].length, "."],
+    [0, "Alphaword".length, ""],
+    [0, "Alpha".length, null],
+    [0, "Alphaword ".length, null],
+    [2, lines[2].length, "."],
+    [4, lines[4].length, ""],
+    [6, 0, null],
+  ]) {
+    const got = await end(line, character);
+    if (got !== want) throw new Error(`${line}:${character}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+  }
 };
 
 /** What cannot be previewed ends `ltxp FILE` with an error status and a reason. */

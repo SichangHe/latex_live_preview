@@ -31,7 +31,7 @@ Nothing starts when you open a file. In a `.tex` file, start the preview explici
 
 - Neovim: `:LtxpPreview` starts it (again: reopens the browser), `:LtxpStop` stops it, `:LtxpLog` opens the latest LaTeX log, `:LtxpSync [on|off]` toggles the preview following the cursor. The installer registers the plugin with lazy.nvim, loaded only when you run one of these. Options: `opts = { cmd = { "/path/to/ltxp" }, cursor_delay_ms = 100 }`.
 - Emacs (29+, built-in Eglot): `M-x ltxp-preview`, `M-x ltxp-stop`, `M-x ltxp-log`, `M-x ltxp-toggle-sync`. The installer adds a loader to your init file; by hand, `(load "/path/to/ltxp.el")` then `(ltxp-setup)`.
-- VS Code / VSCodium: the commands "ltxp: Open preview", "ltxp: Stop preview", "ltxp: Open LaTeX log" and "ltxp: Toggle preview following the cursor". Settings are `ltxp.path` and `ltxp.cursorDelayMs`.
+- VS Code / VSCodium: the commands "ltxp: Open preview", "ltxp: Stop preview", "ltxp: Open LaTeX log" and "ltxp: Toggle preview following the cursor". Settings are `ltxp.path` and `ltxp.cursorDelayMs`. If the Command Palette shows no ltxp commands, the folder is in Restricted Mode: run "Workspaces: Manage Workspace Trust" and trust it, if you do, since LaTeX can run programs.
 - Other editors: run `ltxp` as a language server for LaTeX. Forward search is the command `ltxp.forwardSearch` with arguments `[uri, position]`, or the notification `ltxp/cursor`.
 - No editor: `ltxp main.tex` (or any `.tex` file of the paper) previews the paper and recompiles whenever files change on disk, like `latexmk -pvc`. Clicks print `file:line:column`.
 
@@ -46,6 +46,7 @@ Viewer keys: `+`, `-` and `0` zoom.
 
 ## Limits
 
+- VS Code and Emacs preview one paper at a time per window or project; opening the preview in a file of another paper asks whether to switch. Neovim previews several.
 - LuaLaTeX only. Templates that use pdfTeX-only primitives show the same errors as running `lualatex` on them yourself.
 - `--shell-escape` is always on, so only open documents you trust.
 - Clicks inside math land at the start of the source line.

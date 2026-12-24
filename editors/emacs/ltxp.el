@@ -14,6 +14,7 @@
 
 ;;; Code:
 (require 'eglot)
+(require 'url-util)
 
 (defgroup ltxp nil "Instant LaTeX preview." :group 'tex)
 
@@ -54,13 +55,24 @@
       (add-hook 'post-command-hook #'ltxp--post-command nil t)
     (remove-hook 'post-command-hook #'ltxp--post-command t)))
 
+(defun ltxp--uri ()
+  "URI of the current buffer's file."
+  (concat "file://" (url-hexify-string (file-truename buffer-file-name) url-path-allowed-chars)))
+
 (defun ltxp--open (server)
-  "Open SERVER's preview in the browser."
-  (let ((url (jsonrpc-request server :workspace/executeCommand
-                              '(:command "ltxp.previewUrl" :arguments []))))
-    (if (stringp url)
-        (progn (browse-url url) (message "ltxp: preview at %s" url))
-      (user-error "ltxp: no preview: no \\documentclass here, and no main file found"))))
+  "Open SERVER's preview of the current buffer in the browser.
+SERVER previews one paper.  If this buffer is of another one, ask whether to switch."
+  (let* ((reply (jsonrpc-request server :workspace/executeCommand
+                                 `(:command "ltxp.previewUrl" :arguments [,(ltxp--uri)])))
+         (url (plist-get reply :url)))
+    (cond
+     ((plist-get reply :otherMain)
+      (if (y-or-n-p (format "ltxp: the preview shows %s, one paper at a time.  Preview %s instead? "
+                            (plist-get reply :main) (plist-get reply :otherMain)))
+          (progn (ltxp-stop) (ltxp-preview))
+        (message "ltxp: the preview still shows %s" (plist-get reply :main))))
+     ((stringp url) (browse-url url) (message "ltxp: preview at %s" url))
+     (t (user-error "ltxp: no preview: no \\documentclass here, and no main file found")))))
 
 ;;;###autoload
 (defun ltxp-preview ()
@@ -77,8 +89,8 @@
     (unless server (user-error "ltxp: could not start %s; see *EGLOT events*" (car ltxp-command)))
     (dolist (b (eglot--managed-buffers server))
       (with-current-buffer b (ltxp-mode 1)))
-    (ltxp--open server)
-    (ltxp--send-cursor (current-buffer))))
+    (ltxp--send-cursor (current-buffer))
+    (ltxp--open server)))
 
 (defun ltxp-log ()
   "Open the LaTeX log of the latest finished compile."
@@ -108,7 +120,13 @@
 (defun ltxp-setup ()
   "Register ltxp with Eglot for TeX buffers.  Starts nothing; see `ltxp-preview'."
   (add-to-list 'eglot-server-programs
-               (cons ltxp-modes (lambda (&rest _) (append ltxp-command '(:initializationOptions (:openBrowser :json-false)))))))
+               (cons ltxp-modes
+                     (lambda (&rest _)
+                       ;; Other open buffers may belong to other papers.
+                       (append ltxp-command
+                               `(:initializationOptions
+                                 (:openBrowser :json-false
+                                  ,@(when buffer-file-name (list :preview (ltxp--uri))))))))))
 
 (provide 'ltxp)
 ;;; ltxp.el ends here
