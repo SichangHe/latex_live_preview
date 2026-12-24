@@ -225,6 +225,11 @@ fn main_of_arg(file: &str) -> Result<PathBuf, String> {
         .ok()
         .filter(|p| p.is_file())
         .ok_or_else(|| format!("no such file: {file}"))?;
+    // Whoever serves web guests chose the file; a `% !TEX root` that a guest types must not lead
+    // elsewhere, where the preview would stay after the line is gone.
+    if http::guest_dir().is_some() {
+        return Ok(given);
+    }
     let bytes = std::fs::read(&given).map_err(|e| format!("cannot read {file}: {e}"))?;
     let Some(main) = find_main(&given, &String::from_utf8_lossy(&bytes)) else {
         return Ok(given);
