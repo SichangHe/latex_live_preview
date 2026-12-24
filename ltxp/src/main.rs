@@ -33,6 +33,8 @@ const MAIN_SEARCH_FILES: usize = 2000;
 const GC_INTERVAL: Duration = Duration::from_secs(10);
 /// How often to check for dead TeX processes and old run dirs.
 const TICK: Duration = Duration::from_secs(1);
+/// How long after a run its tools' writes may still show: two polls of the watcher and some.
+const RUN_TAIL: Duration = Duration::from_millis(700);
 /// Extensions of files whose change on disk recompiles.
 const WATCHED_EXTS: [&str; 20] = [
     "tex", "sty", "cls", "clo", "cfg", "def", "fd", "lua", "bib", "bst", "bbx", "cbx", "png",
@@ -60,6 +62,10 @@ pub enum Msg {
     Watchdog(u64),
     /// this compiling TeX process was gone a moment ago
     Gone(i32),
+    /// generation `u64` finished a moment ago
+    RunEnded(u64),
+    /// the delay for a file that keeps changing during runs is over
+    Retry(PathBuf),
     BibDone(u64, PathBuf),
     Jump(PathBuf, usize, usize),
     Reveal(u64, Value),
@@ -207,6 +213,8 @@ struct Project {
     /// bibtex/biber must run again after the next compile: it was asked for while already
     /// running, or what it wrote came too late for the compile it was meant for
     bib_owed: bool,
+    /// generation that just finished, whose late writes still count as made during it
+    ending: Option<u64>,
     /// non-inputs that changed during a run
     deferred: Deferred<PathBuf>,
     /// last seen disk text of TeX inputs, to find the first changed line
@@ -225,9 +233,9 @@ impl Project {
         }
     }
 
-    /// TeX or bibtex/biber is at work.
+    /// TeX or bibtex/biber is at work, or TeX only just stopped.
     fn busy(&self) -> bool {
-        self.engine.busy() || self.bib_running
+        self.engine.busy() || self.bib_running || self.ending == Some(self.engine.generation())
     }
 
     fn broadcast(&mut self, v: &Value) {
@@ -344,6 +352,24 @@ impl Server {
                 self.check_alive();
             }
             Msg::Gone(pid) => self.on_gone(pid),
+            Msg::RunEnded(generation) => {
+                if let Some(p) = &mut self.project
+                    && p.ending == Some(generation)
+                {
+                    p.ending = None;
+                    self.apply_deferred();
+                }
+            }
+            Msg::Retry(file) => {
+                if let Some(p) = &mut self.project {
+                    p.deferred.retry_due(&file);
+                    if p.busy() {
+                        p.deferred.note(file);
+                    } else {
+                        self.apply_changed(vec![file]);
+                    }
+                }
+            }
             Msg::Watchdog(g) => {
                 if let Some(p) = &mut self.project {
                     p.engine.on_watchdog(g);
@@ -430,6 +456,7 @@ impl Server {
             disk_hash: HashMap::new(),
             bib_running: false,
             bib_owed: false,
+            ending: None,
             deferred: Deferred::default(),
             disk_text: HashMap::new(),
             macros: Default::default(),
@@ -523,7 +550,17 @@ impl Server {
             .as_mut()
             .is_some_and(|p| std::mem::take(&mut p.bib_owed));
         self.rerun_if_stale(&pdf, owed);
-        self.apply_deferred();
+        let Some(p) = &mut self.project else { return };
+        p.ending = Some(pdf.generation);
+        self.send_after(RUN_TAIL, Msg::RunEnded(pdf.generation));
+    }
+
+    fn send_after(&self, delay: Duration, msg: Msg) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _ = tx.send(msg);
+        });
     }
 
     /// Compiles again for what changed during the run that just ended.
@@ -532,9 +569,26 @@ impl Server {
         if p.busy() {
             return;
         }
-        let changed: Vec<PathBuf> = p
-            .deferred
-            .after_run()
+        let due = p.deferred.after_run();
+        let mut now = vec![];
+        for (file, delay_s) in due {
+            if delay_s == 0 {
+                now.push(file);
+                continue;
+            }
+            let name = file.display();
+            log(&format!(
+                "{name} keeps changing during runs; next in {delay_s} s"
+            ));
+            self.send_after(Duration::from_secs(delay_s.into()), Msg::Retry(file));
+        }
+        self.apply_changed(now);
+    }
+
+    /// Compiles again for those of `files` whose content changed since TeX saw it.
+    fn apply_changed(&mut self, files: Vec<PathBuf>) {
+        let Some(p) = &mut self.project else { return };
+        let changed: Vec<PathBuf> = files
             .into_iter()
             .filter(|f| match std::fs::read(f) {
                 Ok(bytes) => {
@@ -701,6 +755,7 @@ impl Server {
         if !p.engine.on_dead(pid) {
             return;
         }
+        p.ending = None;
         let msg = "LaTeX stopped unexpectedly (crashed or was killed); edit to compile again";
         p.errors = json!({ "type": "errors", "messages": [msg], "noPdf": p.done.is_none() });
         p.broadcast(&p.errors.clone());

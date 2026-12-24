@@ -129,10 +129,14 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
     - unchanged content (hash) is ignored, so
         tools rewriting identical files cause no loop
     - a non-input changed while
-        TeX runs is applied after the run (`policy::Deferred`)
-        - one that changed during 3 runs in a row is taken to be written by
-            TeX's own shell-escape tools and left alone, so
-            at most 2 extra compiles
+        TeX runs is applied after the run (`policy::Deferred`), never dropped
+        - the run counts for 0.7 s more, as
+            the watcher sees its last writes late
+        - one that changed during 3 runs in a row may be written by
+            TeX's own shell-escape tools: it is applied after 1, 2, 4, ...
+            s, up to an hour
+        - cost: such a tool keeps the preview compiling, ever more rarely;
+            dropping the file left a really changed one stale
     - a removed input, gone for two polls, recompiles
     - a file closed in the editor counts from what is on disk then
     - TeX input → incremental edit from the first changed line; `.bib`

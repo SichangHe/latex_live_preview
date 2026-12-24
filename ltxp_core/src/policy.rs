@@ -154,16 +154,21 @@ pub fn disk_change(in_editor: bool, content_changed: bool, is_input: bool, busy:
 
 } // verus!
 
-/// Runs in a row after which a file that changed during each of them is taken to be written by
-/// TeX's own tools: applying such a change would start the next run, forever.
+/// Runs in a row during which a file may change and still be applied at once; after more, it
+/// looks written by TeX's own tools, and applying it at once would compile forever.
 const MAX_DEFERRED_STREAK: u32 = 2;
+/// The longest wait before applying such a file.
+const MAX_RETRY_DELAY_S: u32 = 3600;
 
-/// Changes to non-inputs seen while TeX ran, to apply once it is idle.
+/// Changes to non-inputs seen while TeX ran, to apply once it is idle. None is ever dropped: a
+/// file that keeps changing during runs is applied after a delay that doubles each time.
 #[derive(Debug)]
 pub struct Deferred<F> {
     pending: HashSet<F>,
     /// finished runs in a row during which each file changed
     streak: HashMap<F, u32>,
+    /// files to be applied when their delay is over
+    waiting: HashSet<F>,
 }
 
 impl<F> Default for Deferred<F> {
@@ -171,6 +176,7 @@ impl<F> Default for Deferred<F> {
         Self {
             pending: HashSet::new(),
             streak: HashMap::new(),
+            waiting: HashSet::new(),
         }
     }
 }
@@ -180,18 +186,34 @@ impl<F: Eq + Hash + Clone> Deferred<F> {
         self.pending.insert(file);
     }
 
-    /// A run ended and no other started: the changed files to apply now.
-    pub fn after_run(&mut self) -> Vec<F> {
-        self.streak.retain(|f, _| self.pending.contains(f));
-        let streak = &mut self.streak;
-        self.pending
-            .drain()
-            .filter(|f| {
-                let n = streak.entry(f.clone()).or_insert(0);
-                *n = n.saturating_add(1);
-                *n <= MAX_DEFERRED_STREAK
-            })
-            .collect()
+    /// A run ended and no other started: the changed files, each with the seconds to wait before
+    /// applying it (then call `retry_due`). A file already waiting is not listed again.
+    pub fn after_run(&mut self) -> Vec<(F, u32)> {
+        let (pending, waiting) = (&self.pending, &self.waiting);
+        self.streak
+            .retain(|f, _| pending.contains(f) || waiting.contains(f));
+        let mut apply = vec![];
+        for file in self.pending.drain() {
+            if self.waiting.contains(&file) {
+                continue;
+            }
+            let n = self.streak.entry(file.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+            let delay_s = match n.checked_sub(MAX_DEFERRED_STREAK + 1) {
+                None => 0,
+                Some(doublings) => (1 << doublings.min(12)).min(MAX_RETRY_DELAY_S),
+            };
+            if delay_s > 0 {
+                self.waiting.insert(file.clone());
+            }
+            apply.push((file, delay_s));
+        }
+        apply
+    }
+
+    /// The wait for `file` is over.
+    pub fn retry_due(&mut self, file: &F) {
+        self.waiting.remove(file);
     }
 }
 

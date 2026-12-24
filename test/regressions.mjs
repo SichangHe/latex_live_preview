@@ -257,16 +257,33 @@ CASES.changeDuringRun = async () => {
   await p.shows(null, (t) => t.includes("newdata") && t.includes("bravoword"));
 };
 
-/** A file that TeX's own tools rewrite differently on every run does not compile forever. */
+/** A file that TeX's own tools rewrite differently on every run compiles ever more rarely. */
 CASES.toolOutput = async () => {
   const doc = tex(`alphaword\n\n\\directlua{os.execute("date +" .. string.char(37, 115, 37, 78) .. " > stamp.csv")}\n${busyFor(1)}`);
   const p = new Preview({ "main.tex": doc });
   p.open("main.tex");
   await p.shows(null, "alphaword");
-  // the initial compile, its rerun for the aux files, and 2 for the tool's file
-  await p.settled(Math.max(8000, SETTLE_MS));
-  const n_runs = p.stderr.match(/cold start|resume after/g).length;
-  if (n_runs > 4) throw new Error(`compiles again and again:\n${p.stderr}`);
+  const n_runs = () => p.stderr.match(/cold start|resume after/g).length;
+  await sleep(45_000);
+  // the first compile, its rerun, 2 at once, then after 1, 2, 4, 8 and 16 s
+  if (n_runs() > 9) throw new Error(`compiles again and again:\n${p.stderr}`);
+};
+
+/** Each of many saves made while the one before compiles reaches the preview. */
+CASES.savesDuringRuns = async () => {
+  const data = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/data.csv") tex.sprint(f:read("l")) f:close() ${mark("read")}}`;
+  const p = new Preview({ "main.tex": tex(`${data}\n\n${busyFor(2)}`), "data.csv": "version0\n" });
+  p.open("main.tex");
+  await p.shows(null, "version0");
+  await p.settled(Math.max(6000, SETTLE_MS));
+  fs.rmSync(p.path(".read"));
+  p.write("data.csv", "version1\n");
+  for (let v = 2; v <= 5; v++) {
+    await until(`TeX to read version ${v - 1}`, () => fs.existsSync(p.path(".read")));
+    fs.rmSync(p.path(".read"));
+    p.write("data.csv", `version${v}\n`);
+  }
+  await p.shows(null, "version5");
 };
 
 /** A closed file put back on disk to what it was before it was edited shows as that. */

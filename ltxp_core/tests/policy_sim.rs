@@ -162,40 +162,65 @@ fn reruns_converge_and_stop() {
 }
 
 /// A tool TeX runs rewrites its output differently during every run while the user changes a
-/// figure, also during runs: rebuilds stop, and the last build has the user's last figure.
+/// figure, mostly during runs, over hours: the last build has the user's last figure, and the
+/// tool's rebuilds come ever further apart.
 #[test]
 fn disk_changes_do_not_loop_nor_get_lost() {
     const FIGURE: u8 = 0;
     const TOOL_OUTPUT: u8 = 1;
+    /// seconds simulated per run of the test
+    const DURATION_S: u32 = 20_000;
     let mut r = Rng(0xfeed_beef_cafe_f00d);
-    for seed in 0..runs() {
+    for seed in 0..runs() / 100 {
         let has_tool = r.chance(50);
+        let n_changes = r.below(20) as u32;
         let (mut figure, mut built, mut builds) = (0u32, 0u32, 1u32);
         let mut deferred = Deferred::default();
+        // (due second, file)
+        let mut timers: Vec<(u32, u8)> = vec![];
         let mut busy = true;
-        for _ in 0..200 {
-            if figure < 2 && r.chance(10) {
+        // the user stops early enough for any delay to pass
+        for now in 0..DURATION_S {
+            let mut apply = vec![];
+            if figure < n_changes && now < DURATION_S / 2 && r.chance(40) {
                 figure += 1;
                 match disk_change(false, true, false, busy, false, 0) {
                     DiskChange::Later => deferred.note(FIGURE),
-                    DiskChange::Cold => (busy, built, builds) = (true, figure, builds + 1),
+                    DiskChange::Cold => apply.push(FIGURE),
                     c => panic!("seed {seed}: user change gave {c:?}"),
                 }
             }
-            if busy && r.chance(30) {
+            if busy && r.chance(40) {
                 if has_tool {
                     let c = disk_change(false, true, false, true, false, 0);
                     assert_eq!(c, DiskChange::Later, "seed {seed}");
                     deferred.note(TOOL_OUTPUT);
                 }
                 busy = false;
-                let apply = deferred.after_run();
-                if !apply.is_empty() {
-                    (busy, built, builds) = (true, figure, builds + 1);
+                for (file, delay_s) in deferred.after_run() {
+                    match delay_s {
+                        0 => apply.push(file),
+                        _ => timers.push((now + delay_s, file)),
+                    }
                 }
+            }
+            for (_, file) in timers.extract_if(.., |(due, _)| *due <= now) {
+                deferred.retry_due(&file);
+                if busy {
+                    deferred.note(file);
+                } else {
+                    apply.push(file);
+                }
+            }
+            assert!(timers.len() <= 2, "seed {seed}: timers pile up: {timers:?}");
+            // only content that differs from what the last build saw starts one
+            if apply.iter().any(|&f| f == TOOL_OUTPUT || built != figure) {
+                (busy, built, builds) = (true, figure, builds + 1);
             }
         }
         assert_eq!(built, figure, "seed {seed}: the figure change was lost");
-        assert!(builds <= 7, "seed {seed}: rebuilt {builds} times");
+        // at most: the user's changes, 14 doublings, then hourly
+        let limit = 2 * n_changes + 14 + DURATION_S / 3600 + 4;
+        assert!(builds <= limit, "seed {seed}: rebuilt {builds} times");
     }
 }
