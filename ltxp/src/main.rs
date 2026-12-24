@@ -31,6 +31,8 @@ const MAIN_SEARCH_UP: usize = 4;
 /// Stop the main-file search after this many `.tex` files.
 const MAIN_SEARCH_FILES: usize = 2000;
 const GC_INTERVAL: Duration = Duration::from_secs(10);
+/// How often to check for dead TeX processes and old run dirs.
+const TICK: Duration = Duration::from_secs(1);
 /// Extensions of files whose change on disk recompiles.
 const WATCHED_EXTS: [&str; 20] = [
     "tex", "sty", "cls", "clo", "cfg", "def", "fd", "lua", "bib", "bst", "bbx", "cbx", "png",
@@ -56,6 +58,8 @@ pub enum Msg {
     Fs(PathBuf),
     Tick,
     Watchdog(u64),
+    /// this compiling TeX process was gone a moment ago
+    Gone(i32),
     BibDone(u64, PathBuf),
     Jump(PathBuf, usize, usize),
     Reveal(u64, Value),
@@ -101,7 +105,7 @@ fn main() {
     let ttx = tx.clone();
     std::thread::spawn(move || {
         while ttx.send(Msg::Tick).is_ok() {
-            std::thread::sleep(GC_INTERVAL);
+            std::thread::sleep(TICK);
         }
     });
     let mut srv = Server {
@@ -323,7 +327,11 @@ impl Server {
             }
             Msg::Click(v) => self.on_click(&v),
             Msg::Fs(path) => self.on_fs(path),
-            Msg::Tick => self.gc_runs(),
+            Msg::Tick => {
+                self.gc_runs();
+                self.check_alive();
+            }
+            Msg::Gone(pid) => self.on_gone(pid),
             Msg::Watchdog(g) => {
                 if let Some(p) = &mut self.project {
                     p.engine.on_watchdog(g);
@@ -503,7 +511,6 @@ impl Server {
                 })
             })
             .collect();
-        let Some(done) = p.done.clone() else { return };
         if changed.is_empty() {
             return;
         }
@@ -511,14 +518,14 @@ impl Server {
             log(&format!("{} changed on disk during the run", f.display()));
         }
         p.auto_reruns = 0;
-        if changed
+        let bib = changed
             .iter()
-            .any(|f| f.extension().is_some_and(|e| e == "bib"))
-        {
+            .any(|f| f.extension().is_some_and(|e| e == "bib"));
+        match p.done.clone() {
             // bibtex/biber, then a compile that reads the other changed files too
-            self.rerun_if_stale(&done, true);
-        } else {
-            p.engine.cold(Some(&done.dir));
+            Some(done) if bib => self.rerun_if_stale(&done, true),
+            Some(done) => p.engine.cold(Some(&done.dir)),
+            None => p.engine.cold(None),
         }
     }
 
@@ -635,6 +642,31 @@ impl Server {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
+    }
+
+    /// A process that just finished looks gone while its `done` event is still on the way, so
+    /// ask again after a moment.
+    fn check_alive(&mut self) {
+        let Some(p) = &self.project else { return };
+        for pid in p.engine.gone() {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(TICK);
+                let _ = tx.send(Msg::Gone(pid));
+            });
+        }
+    }
+
+    fn on_gone(&mut self, pid: i32) {
+        let Some(p) = &mut self.project else { return };
+        if !p.engine.on_dead(pid) {
+            return;
+        }
+        let msg = "LaTeX stopped unexpectedly (crashed or was killed); edit to compile again";
+        p.errors = json!({ "type": "errors", "messages": [msg], "noPdf": p.done.is_none() });
+        p.broadcast(&p.errors.clone());
+        self.show_message(1, &format!("ltxp: {msg}"));
+        self.apply_deferred();
     }
 
     /// Viewer click: jump the editor to the exact source character.

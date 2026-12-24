@@ -80,6 +80,11 @@ server-side engine
 - edit(file, line): resume the latest non-stale snapshot;
     drop stale ones after sending `go`
     - none: cold gen
+- a compiling process that dies (crash, out of memory) is found by
+    polling its PID each second, reported, and nothing counts as
+    compiling any more
+    - parked snapshots auto-reap their clones (`SA_NOCLDWAIT`), or
+        a dead one would linger as a zombie and look alive
 - cold gens keep existing snapshots until their own replace them page by page
 - only events of the current gen count; older gens' snapshots are told to
     quit

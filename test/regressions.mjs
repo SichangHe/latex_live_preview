@@ -253,6 +253,27 @@ CASES.revertAfterClose = async () => {
   await p.shows(null, "alphaword");
 };
 
+/** A TeX process that dies is reported, and later changes compile again. */
+CASES.deadProcess = async () => {
+  // kills TeX itself while `die.flag` (unwatched) is in the project
+  const die = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/die.flag") if f then os.execute("kill -9 $PPID") end}`;
+  const data = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/data.csv") tex.sprint(f:read("l")) f:close()}`;
+  const p = new Preview({ "main.tex": tex(`alphaword\n\n${data}\n\n${die}`), "data.csv": "olddata\n", "die.flag": "" });
+  const reports = () => p.messages.filter((m) => m.method === "window/showMessage" && m.params.message.includes("stopped unexpectedly")).length;
+  p.open("main.tex");
+  await until("a report of the dead first compile", () => reports() === 1, 15_000);
+  fs.rmSync(p.path("die.flag"));
+  p.write("data.csv", "newdata\n");
+  await p.shows(null, "newdata");
+  await p.settled();
+  p.write("die.flag", "");
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await until("a report of the dead resumed compile", () => reports() === 2, 15_000);
+  fs.rmSync(p.path("die.flag"));
+  p.write("data.csv", "lastdata\n");
+  await p.shows(null, "lastdata");
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {

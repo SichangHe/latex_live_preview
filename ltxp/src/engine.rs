@@ -121,6 +121,19 @@ impl Engine {
         self.sched.reads(&file.to_path_buf())
     }
 
+    /// The processes compiling now that no longer exist.
+    pub fn gone(&self) -> Vec<i32> {
+        // SAFETY: signal 0 only asks whether the process exists
+        let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
+        let running = self.sched.running().iter();
+        running.copied().filter(|&pid| !exists(pid)).collect()
+    }
+
+    /// See `Scheduler::on_dead`.
+    pub fn on_dead(&mut self, pid: i32) -> bool {
+        self.sched.on_dead(pid)
+    }
+
     /// A generation is compiling.
     pub fn busy(&self) -> bool {
         self.sched.busy()

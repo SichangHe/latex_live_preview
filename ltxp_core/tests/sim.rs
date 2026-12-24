@@ -373,6 +373,33 @@ impl World {
         }
     }
 
+    /// A running TeX process dies (crash, out of memory).
+    fn crash(&mut self) {
+        let Some(&pid) = self.running.keys().nth(self.rng.below(self.running.len())) else {
+            return;
+        };
+        self.running.remove(&pid);
+        self.log.push(format!("crash {pid}"));
+    }
+
+    /// The server checks that the running processes are alive; the user types on after hearing
+    /// that one died. A finished one whose `done` is still in the pipe looks dead too.
+    fn check_alive(&mut self) {
+        let gone: Vec<Pid> = self
+            .sched
+            .running()
+            .iter()
+            .filter(|pid| !self.running.contains_key(pid))
+            .copied()
+            .collect();
+        for pid in gone {
+            self.log.push(format!("found dead {pid}"));
+            assert!(self.sched.on_dead(pid));
+            assert!(!self.sched.busy(), "busy without a process");
+            self.edit();
+        }
+    }
+
     fn step(&mut self, edits: bool) {
         match self.rng.below(10) {
             // edits come in bursts, as typing does
@@ -390,11 +417,15 @@ impl World {
                 self.parked.remove(&pid);
                 self.dead.push(pid);
             }
+            4 if edits && self.rng.chance(3) => self.crash(),
             2..=4 => self.step_tex(),
             5..=6 => self.deliver_event(),
             _ => self.browser_step(),
         }
         self.tick_watchdogs();
+        if self.rng.chance(5) {
+            self.check_alive();
+        }
         assert!(
             self.sched.n_snaps() <= MAX_SNAPS,
             "kept {} snapshots",
@@ -404,6 +435,7 @@ impl World {
 
     fn settled(&self) -> bool {
         self.running.is_empty()
+            && !self.sched.busy()
             && self.events.is_empty()
             && self.watchdogs.is_empty()
             && self.sse.is_empty()

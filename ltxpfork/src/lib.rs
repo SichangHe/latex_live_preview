@@ -209,6 +209,22 @@ unsafe extern "C" fn l_realpath(l: *mut lua_State) -> c_int {
     1
 }
 
+/// `autoreap(on)`: with `on`, exited children vanish at once instead of waiting to be
+/// collected, so whoever watches their PID sees that they are gone.
+unsafe extern "C" fn l_autoreap(l: *mut lua_State) -> c_int {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        action.sa_flags = if lua_toboolean(l, 1) != 0 {
+            libc::SA_NOCLDWAIT
+        } else {
+            0
+        };
+        libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
+    }
+    0
+}
+
 /// `reap()`: collects exited children without blocking.
 unsafe extern "C" fn l_reap(_l: *mut lua_State) -> c_int {
     while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
@@ -224,13 +240,14 @@ unsafe extern "C" fn l_getpid(l: *mut lua_State) -> c_int {
 /// Called by Lua's `package.loadlib` with a valid state.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaopen_ltxpfork(l: *mut lua_State) -> c_int {
-    let fns: [(&CStr, LuaFn); 8] = [
+    let fns: [(&CStr, LuaFn); 9] = [
         (c"fork", l_fork),
         (c"detach", l_detach),
         (c"readline", l_readline),
         (c"mkfifo", l_mkfifo),
         (c"exit", l_exit),
         (c"reap", l_reap),
+        (c"autoreap", l_autoreap),
         (c"getpid", l_getpid),
         (c"realpath", l_realpath),
     ];
