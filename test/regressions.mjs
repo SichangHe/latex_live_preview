@@ -451,6 +451,15 @@ CASES.deepInput = async () => {
   await p.shows(null, "bravoword");
 };
 
+/** Deleting an input shows in the preview. */
+CASES.deletedInput = async () => {
+  const p = new Preview({ "main.tex": tex("\\IfFileExists{chap.tex}{\\input{chap}}{gonemarker}"), "chap.tex": "alphaword\n" }, { disk: "main.tex" });
+  await p.shows(null, "alphaword");
+  await p.settled();
+  fs.rmSync(p.path("chap.tex"));
+  await p.shows(null, "gonemarker");
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {

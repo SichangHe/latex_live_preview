@@ -506,11 +506,16 @@ impl Server {
             .deferred
             .after_run()
             .into_iter()
-            .filter(|f| {
-                std::fs::read(f).is_ok_and(|bytes| {
+            .filter(|f| match std::fs::read(f) {
+                Ok(bytes) => {
                     let h = content_hash(&bytes);
                     p.disk_hash.insert(f.clone(), h) != Some(h)
-                })
+                }
+                // an input that was removed
+                Err(_) => {
+                    p.disk_hash.remove(f);
+                    p.disk_text.remove(f).is_some()
+                }
             })
             .collect();
         if changed.is_empty() {
@@ -787,7 +792,7 @@ impl Server {
     fn on_fs(&mut self, path: PathBuf) {
         let Some(p) = &mut self.project else { return };
         let Ok(bytes) = std::fs::read(&path) else {
-            return;
+            return self.on_removed(path);
         };
         let h = content_hash(&bytes);
         let old_hash = p.disk_hash.insert(path.clone(), h);
@@ -832,6 +837,23 @@ impl Server {
             (DiskChange::Bib, Some(d)) => self.rerun_if_stale(&d, true),
             (_, Some(d)) => p.engine.cold(Some(&d.dir)),
         }
+    }
+
+    /// A file that could not be read: recompiles if it is an input that no longer exists.
+    fn on_removed(&mut self, path: PathBuf) {
+        let Some(p) = &mut self.project else { return };
+        if path.exists() || self.docs.contains_key(&path) || !p.disk_text.contains_key(&path) {
+            return;
+        }
+        if p.engine.busy() {
+            // TeX's own tools may write and delete files during a run
+            return p.deferred.note(path);
+        }
+        p.disk_text.remove(&path);
+        p.disk_hash.remove(&path);
+        log(&format!("{} was removed", path.display()));
+        p.auto_reruns = 0;
+        p.engine.edit(&path, 1);
     }
 
     fn on_lsp(&mut self, msg: Value) {

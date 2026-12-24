@@ -1,7 +1,7 @@
 //! Project directory watching by polling, so changes made outside the editor recompile. Polling
 //! is portable (Linux, macOS) and copes with new directories and atomic renames alike.
 use crate::Msg;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, SystemTime};
@@ -49,7 +49,7 @@ fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u
     files
 }
 
-/// Sends `Msg::Fs(path)` for each file under `root` passing `want` that appears or changes,
+/// Sends `Msg::Fs(path)` for each file under `root` passing `want` that appears, changes or goes,
 /// and for each changing file received on `extra` (inputs outside `root`, e.g. `../x.tex`).
 pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
@@ -65,6 +65,8 @@ pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, t
             files
         };
         let mut seen = scan_all(&extras);
+        // gone at the last poll; an editor's save can leave a file missing for a moment
+        let mut missing = HashSet::new();
         loop {
             std::thread::sleep(POLL);
             for p in extra.try_iter() {
@@ -74,12 +76,22 @@ pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, t
                 }
                 extras.push(p);
             }
-            let now = scan_all(&extras);
+            let mut now = scan_all(&extras);
+            let mut still_missing = HashSet::new();
+            for (path, stamp) in seen.iter().filter(|(p, _)| !now.contains_key(*p)) {
+                if !missing.contains(path) {
+                    still_missing.insert((path.clone(), *stamp));
+                } else if tx.send(Msg::Fs(path.clone())).is_err() {
+                    return;
+                }
+            }
+            missing = still_missing.iter().map(|(p, _)| p.clone()).collect();
             for (path, stamp) in &now {
                 if seen.get(path) != Some(stamp) && tx.send(Msg::Fs(path.clone())).is_err() {
                     return;
                 }
             }
+            now.extend(still_missing);
             seen = now;
         }
     });

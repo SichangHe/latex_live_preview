@@ -130,6 +130,7 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
         - one that changed during 3 runs in a row is taken to be written by
             TeX's own shell-escape tools and left alone, so
             at most 2 extra compiles
+    - a removed input, gone for two polls, recompiles
     - a file closed in the editor counts from what is on disk then
     - TeX input → incremental edit from the first changed line; `.bib`
         → bibtex/biber rerun; other → cold gen seeded with
