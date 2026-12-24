@@ -14,6 +14,13 @@ async function run({ until, sleep, shown }) {
   fs.writeFileSync(path.join(dir, "a.tex"), tex("alphaword"));
   fs.writeFileSync(path.join(dir, "b.tex"), tex("bravoword"));
   const open = async (name) => vscode.window.showTextDocument(await vscode.workspace.openTextDocument(path.join(dir, name)));
+
+  // An unsaved file has no preview, and must not keep a saved one from having it.
+  await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({ language: "latex", content: tex("unsaved") }));
+  void vscode.commands.executeCommand("ltxp.openPreview"); // does not end: it waits on its message
+  await sleep(3000);
+  await vscode.commands.executeCommand("notifications.clearAll");
+
   await open("a.tex");
   await vscode.commands.executeCommand("ltxp.openPreview");
   await until("first paper", async () => (await shown()).includes("alphaword"));
