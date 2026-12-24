@@ -507,10 +507,19 @@ CASES.detachFailure = async () => {
   // a folder where the next clone wants its log file, standing in for a full disk
   fs.mkdirSync(path.join(run, `g${Number(generation) + 1}`, "main.log"), { recursive: true });
   const log = path.join(run, `g${generation}`, "main.log");
-  const before = fs.readFileSync(log, "latin1");
+  // held open, as the run dir it is in may be cleaned up meanwhile
+  const fd = fs.openSync(log, "r");
+  const contents = () => {
+    const bytes = Buffer.alloc(fs.fstatSync(fd).size);
+    fs.readSync(fd, bytes, 0, bytes.length, 0);
+    return bytes.toString("latin1");
+  };
+  const before = contents();
   p.editLine("main.tex", 2, "alphaword", "bravoword");
   await p.shows(null, "bravoword");
-  if (fs.readFileSync(log, "latin1") !== before) throw new Error("the failed clone wrote into an earlier log");
+  const after = contents();
+  fs.closeSync(fd);
+  if (after !== before) throw new Error("the failed clone wrote into an earlier log");
 };
 
 /** A new file under a symlinked folder keeps following the editor once saved. */
