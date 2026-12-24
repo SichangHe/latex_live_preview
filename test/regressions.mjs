@@ -478,6 +478,39 @@ CASES.portInUse = async () => {
   }
 };
 
+const bibEntry = (title) => `@book{knuth, author={Donald Knuth}, title={${title}}, year={1984}, publisher={AW}}\n`;
+const cited = "Abstract alphaword \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
+
+/** A file written during the compile that bibtex follows does not cost the citations. */
+CASES.changeBeforeBibtex = async () => {
+  const p = new Preview({ "main.tex": tex(`\\directlua{${mark("started")}}\n${busyFor(2)}\n${cited}`), "refs.bib": bibEntry("Citedtitle") });
+  p.open("main.tex");
+  await until("TeX to start", () => fs.existsSync(p.path(".started")));
+  p.write("other.png", "not read by TeX");
+  await p.shows("the citation", (t) => t.includes("Citedtitle") && t.includes("[1]"));
+};
+
+/** A `.bib` change still arrives when the user types while bibtex runs on it. */
+CASES.editDuringBibtex = async () => {
+  const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, "bibtex")).find((f) => fs.existsSync(f));
+  // the real bibtex, slowed so that the edit surely happens while it runs
+  const slow = new Folder({});
+  fs.writeFileSync(slow.path("bibtex"), `#!/bin/sh\ntouch '${slow.path("started")}'\nsleep 3\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  try {
+    const p = new Preview({ "main.tex": tex(cited), "refs.bib": bibEntry("Oldtitle") }, { env: { PATH: `${slow.dir}${path.delimiter}${process.env.PATH}` } });
+    p.open("main.tex");
+    await p.shows(null, "Oldtitle");
+    await p.settled(Math.max(6000, SETTLE_MS));
+    fs.rmSync(slow.path("started"));
+    p.write("refs.bib", bibEntry("Newtitle"));
+    await until("bibtex to start", () => fs.existsSync(slow.path("started")));
+    p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
+    await p.shows("the new title and text", (t) => t.includes("Newtitle") && t.includes("bravoword"));
+  } finally {
+    slow.stop();
+  }
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {

@@ -202,6 +202,11 @@ struct Project {
     diagnosed: HashSet<PathBuf>,
     /// content hash of each watched file as last seen on disk
     disk_hash: HashMap<PathBuf, u64>,
+    /// bibtex/biber is running: its run counts as compiling, and no second one starts
+    bib_running: bool,
+    /// bibtex/biber must run again after the next compile: it was asked for while already
+    /// running, or what it wrote came too late for the compile it was meant for
+    bib_owed: bool,
     /// non-inputs that changed during a run
     deferred: Deferred<PathBuf>,
     /// last seen disk text of TeX inputs, to find the first changed line
@@ -218,6 +223,11 @@ impl Project {
             (p, None) => p.as_ref(),
             (_, d) => d.as_ref(),
         }
+    }
+
+    /// TeX or bibtex/biber is at work.
+    fn busy(&self) -> bool {
+        self.engine.busy() || self.bib_running
     }
 
     fn broadcast(&mut self, v: &Value) {
@@ -339,13 +349,7 @@ impl Server {
                     p.engine.on_watchdog(g);
                 }
             }
-            Msg::BibDone(g, dir) => {
-                if let Some(p) = &mut self.project
-                    && p.engine.generation() == g
-                {
-                    p.engine.cold(Some(&dir));
-                }
-            }
+            Msg::BibDone(g, dir) => self.on_bib_done(g, &dir),
             Msg::Jump(file, line, col) => {
                 if !self.lsp {
                     return println!("{}:{}:{}", file.display(), line + 1, col + 1);
@@ -424,6 +428,8 @@ impl Server {
             auto_reruns: 0,
             diagnosed: HashSet::new(),
             disk_hash: HashMap::new(),
+            bib_running: false,
+            bib_owed: false,
             deferred: Deferred::default(),
             disk_text: HashMap::new(),
             macros: Default::default(),
@@ -462,6 +468,24 @@ impl Server {
         }
     }
 
+    /// bibtex/biber finished its work for generation `generation` in `dir`.
+    fn on_bib_done(&mut self, generation: u64, dir: &Path) {
+        let Some(p) = &mut self.project else { return };
+        p.bib_running = false;
+        if p.engine.generation() == generation {
+            return p.engine.cold(Some(dir));
+        }
+        // the user typed meanwhile: run it again for what is current now, or after that
+        p.bib_owed = true;
+        if !p.engine.busy()
+            && let Some(done) = p.done.clone()
+        {
+            p.bib_owed = false;
+            self.rerun_if_stale(&done, true);
+            self.apply_deferred();
+        }
+    }
+
     fn on_pdf(&mut self, pdf: Pdf) {
         let Some(p) = &mut self.project else { return };
         p.broadcast(&pdf_msg(&pdf, pdf.first_changed));
@@ -494,14 +518,18 @@ impl Server {
             self.show_message(1, &format!("ltxp: LaTeX produced no PDF: {first}"));
         }
         self.publish_diagnostics(&pdf.dir);
-        self.rerun_if_stale(&pdf, false);
+        let owed = self
+            .project
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.bib_owed));
+        self.rerun_if_stale(&pdf, owed);
         self.apply_deferred();
     }
 
     /// Compiles again for what changed during the run that just ended.
     fn apply_deferred(&mut self) {
         let Some(p) = &mut self.project else { return };
-        if p.engine.busy() {
+        if p.busy() {
             return;
         }
         let changed: Vec<PathBuf> = p
@@ -587,8 +615,10 @@ impl Server {
                 p.auto_reruns += 1;
                 return p.engine.cold(Some(&pdf.dir));
             }
+            Rerun::BibThenCold if p.bib_running => return p.bib_owed = true,
             Rerun::BibThenCold => p.auto_reruns += 1,
         }
+        p.bib_running = true;
         let bib = if bib == Bib::Biber { "biber" } else { "bibtex" };
         let (tx, generation, dir, root) = (
             self.tx.clone(),
@@ -812,7 +842,7 @@ impl Server {
             self.docs.contains_key(&path),
             content_changed,
             is_input,
-            p.engine.busy(),
+            p.busy(),
             is_bib,
             first_diff,
         );
@@ -847,7 +877,7 @@ impl Server {
         if path.exists() || self.docs.contains_key(&path) || !p.disk_text.contains_key(&path) {
             return;
         }
-        if p.engine.busy() {
+        if p.busy() {
             // TeX's own tools may write and delete files during a run
             return p.deferred.note(path);
         }
