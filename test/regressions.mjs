@@ -4,6 +4,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -393,6 +394,20 @@ CASES.incrementalKeepsAux = async () => {
   const text = await p.viewer.text();
   if (!complete(text)) throw new Error(`incomplete after the edit:\n${text}`);
   if (n_cold() !== before) throw new Error(`the edit caused a full compile:\n${p.stderr}`);
+};
+
+/** A click after a final accented letter still moves the editor. */
+CASES.clickAfterAccent = async () => {
+  const line = "Several plain words, then the last ones end in café";
+  const p = new Preview({ "main.tex": tex(line) });
+  p.open("main.tex");
+  await p.shows(null, "café");
+  await p.settled();
+  const click = { url: p.viewer.done.url, page: 1, x: 200, y: 130, before: "wordsthenthelastonesendincafe", after: "" };
+  await new Promise((r) => http.request(new URL("/click", p.viewer.url), { method: "POST" }, (res) => res.resume().on("end", r)).end(JSON.stringify(click)));
+  const jump = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection), 10_000);
+  const { line: l, character } = jump.params.selection.start;
+  if (l !== 2 || character !== line.length) throw new Error(`jumped to ${l}:${character}`);
 };
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
