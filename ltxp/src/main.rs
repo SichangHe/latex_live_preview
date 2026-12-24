@@ -385,7 +385,9 @@ impl Server {
             .unwrap_or(0);
         let listener = match TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => l,
-            Err(e) => return log(&format!("cannot listen on port {port}: {e}")),
+            Err(e) => {
+                return self.show_message(1, &format!("ltxp: cannot listen on port {port}: {e}"));
+            }
         };
         if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
             return log(&format!("cannot create {}: {e}", run_dir.display()));

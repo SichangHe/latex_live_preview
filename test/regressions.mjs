@@ -460,6 +460,19 @@ CASES.deletedInput = async () => {
   await p.shows(null, "gonemarker");
 };
 
+/** A taken viewer port is reported in the editor. */
+CASES.portInUse = async () => {
+  const taken = net.createServer().listen(0, "127.0.0.1");
+  await new Promise((r) => taken.once("listening", r));
+  try {
+    const p = new Preview({ "main.tex": tex("alphaword") }, { env: { LTXP_PORT: String(taken.address().port) } });
+    p.open("main.tex");
+    await until("a message about the port", () => p.messages.find((m) => m.method === "window/showMessage" && m.params.message.includes("port")), 10_000);
+  } finally {
+    taken.close();
+  }
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {
