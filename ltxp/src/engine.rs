@@ -226,6 +226,8 @@ impl Engine {
             ])
             .current_dir(&dir)
             .env("TEXINPUTS", texinputs)
+            // unwrapped log lines, which `-file-line-error` messages are read from
+            .env("max_print_line", "10000")
             .env("LTXP_PROJECT", project)
             .env("LTXP_NATIVE", &self.native)
             .env("LTXP_EVENTS", self.run_dir.join("ev"))

@@ -274,6 +274,17 @@ CASES.deadProcess = async () => {
   await p.shows(null, "lastdata");
 };
 
+/** Errors in files with long paths reach the editor and the preview. */
+CASES.longPathError = async () => {
+  const chapter = "a-folder-with-a-rather-long-name/and-a-chapter-with-a-long-name-too.tex";
+  const p = new Preview({ "main.tex": tex(`\\input{${chapter}}`), [chapter]: "word \\nosuchcommand\n" });
+  p.open("main.tex");
+  const found = () => p.messages.find((m) => m.method === "textDocument/publishDiagnostics" && m.params.uri === p.uri(chapter) && m.params.diagnostics.length);
+  const { params } = await until("a diagnostic in the chapter", found);
+  const [d] = params.diagnostics;
+  if (d.range.start.line !== 0 || !d.message.startsWith("Undefined control sequence")) throw new Error(`wrong diagnostic ${JSON.stringify(d)}`);
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {

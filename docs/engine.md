@@ -104,6 +104,7 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this
 - diagnostics: `-file-line-error` lines of the done log
+    - `max_print_line` is raised, or TeX wraps them at 79 columns
 - GC of old run dirs every 10 s
 - disk changes (`ltxp/src/watch.rs`):
     polls mtime+size every 300 ms under the project dir (non-hidden, depth ≤ 4,
