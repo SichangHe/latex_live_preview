@@ -1021,11 +1021,15 @@ impl Server {
                             log.map_or(Value::Null, |l| l.display().to_string().into())
                         })
                     }
-                    // with a document URI: `{ "otherMain": PATH }` if it is of another paper
+                    // with a document URI: `{ "url", "main" }`, or `{ "otherMain" }` if it is of
+                    // another paper
                     Some("ltxp.previewUrl") => result = self.project.as_ref().map_or(Value::Null, |p| {
                         let file = params["arguments"][0].as_str().map(uri2path);
                         match file.and_then(|f| self.other_main(p, &f)) {
                             Some(main) => json!({ "otherMain": main }),
+                            None if params["arguments"][0].is_string() => {
+                                json!({ "url": p.url, "main": p.main_tex })
+                            }
                             None => p.url.clone().into(),
                         }
                     }),

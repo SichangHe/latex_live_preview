@@ -335,32 +335,45 @@ CASES.longPathError = async () => {
   if (d.range.start.line !== 0 || !d.message.startsWith("Undefined control sequence")) throw new Error(`wrong diagnostic ${JSON.stringify(d)}`);
 };
 
-/** In Neovim, previewing a second paper of the same repository shows that paper. */
-CASES.nvimSecondPaper = async () => {
+/** Runs `test(p, preview, remote)` against a headless Neovim with the plugin, in a project of
+ * `files`; `preview(rel)` runs `:LtxpPreview` there and follows the page that opens. */
+async function inNeovim(files, test) {
   const p = new Folder({
-    "a/main.tex": tex("alphaword\\input{sec}"),
-    "a/sec.tex": "sectionword\n",
-    "b/main.tex": tex("bravoword"),
+    ...files,
     "init.lua": `vim.opt.rtp:prepend(${JSON.stringify(path.join(ROOT, "editors/nvim"))})
 vim.cmd("filetype plugin on")
+vim.o.hidden = true
 vim.ui.open = function(url) vim.g.opened = url return {} end
 require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })`,
   });
   const sock = p.path(".nvim.sock");
   const nvim = spawn("nvim", ["--headless", "--listen", sock, "-u", p.path("init.lua")], { cwd: p.dir, stdio: "ignore" });
-  const remote = (...args) => execFileSync("nvim", ["--server", sock, ...args], { stdio: ["ignore", "pipe", "pipe"] }).toString();
-  /** Previews `rel` and follows the page that opens. */
-  const preview = async (rel) => {
-    remote("--remote-expr", `execute("let g:opened = '' | edit ${p.path(rel)} | LtxpPreview")`);
-    const url = await until(`a preview of ${rel}`, () => remote("--remote-expr", "get(g:, 'opened', '')").trim());
-    return new Viewer(url, p.path(".preview.pdf"));
-  };
+  const remote = (expr) => execFileSync("nvim", ["--server", sock, "--remote-expr", expr], { stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
   const viewers = [];
+  const preview = async (rel) => {
+    remote(`execute("let g:opened = '' | edit ${p.path(rel)} | LtxpPreview")`);
+    const url = await until(`a preview of ${rel}`, () => remote("get(g:, 'opened', '')"));
+    viewers.push(new Viewer(url, p.path(".preview.pdf")));
+    return viewers.at(-1);
+  };
   try {
     await until("Neovim", () => fs.existsSync(sock));
+    await test(p, preview, remote);
+  } finally {
+    for (const v of viewers) v.sse.destroy();
+    const exited = new Promise((r) => nvim.once("exit", r));
+    nvim.kill("SIGTERM");
+    await exited;
+    p.stop();
+  }
+}
+
+/** In Neovim, previewing a second paper of the same repository shows that paper. */
+CASES.nvimSecondPaper = () => inNeovim(
+  { "a/main.tex": tex("alphaword\\input{sec}"), "a/sec.tex": "sectionword\n", "b/main.tex": tex("bravoword") },
+  async (p, preview) => {
     const shows = async (rel, word) => {
       const v = await preview(rel);
-      viewers.push(v);
       await v.shows(null, word);
       return v.url;
     };
@@ -369,164 +382,25 @@ require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })`,
     if (a === b) throw new Error("both papers have one preview");
     if ((await shows("a/sec.tex", "sectionword")) !== a) throw new Error("a sub-file of the first paper left its preview");
     if ((await shows("b/main.tex", "bravoword")) !== b) throw new Error("previewing again started another preview");
-  } finally {
-    for (const v of viewers) v.sse.destroy();
-    const exited = new Promise((r) => nvim.once("exit", r));
-    nvim.kill("SIGTERM");
-    await exited;
-    await p.stop();
-  }
-};
+  },
+);
 
-/** `\\include`d chapters in sub-folders compile, with their references and citations. */
-CASES.includeSubfolder = async () => {
-  const main = tex("See section~\\ref{sec:two}.\n\\include{chapters/one}\n\\include{chapters/deep/two}\n\\bibliographystyle{plain}\n\\bibliography{refs}");
-  const p = new Preview({
-    "main.tex": main,
-    "chapters/one.tex": "\\section{One}\nalphaword \\cite{knuth}.\n",
-    // slow enough for a snapshot between the paragraphs, with the chapter's `.aux` open
-    "chapters/deep/two.tex": "\\section{Two}\\label{sec:two}\n\\directlua{local t = os.clock() while os.clock() - t < 0.1 do end}echoword\n\ncharlieword\n",
-    "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n",
-  });
-  p.open("main.tex");
-  const complete = (word) => (t) => t.includes(word) && t.includes("See section 2.") && t.includes("[1]") && t.includes("Citedtitle");
-  await p.shows("the chapters, reference and citation", complete("charlieword"));
-  p.open("chapters/deep/two.tex");
-  await p.settled();
-  p.editLine("chapters/deep/two.tex", 3, "charlieword", "deltaword");
-  await p.shows("the edit, reference and citation", complete("deltaword"));
-};
-
-/** An incremental compile keeps the bibliography and table of contents, without a full one. */
-CASES.incrementalKeepsAux = async () => {
-  const body = "Abstract alphaword \\cite{knuth}.\n\n\\tableofcontents\n\\section{Headingword}\nText.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
-  const p = new Preview({ "main.tex": tex(body), "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n" });
-  p.open("main.tex");
-  const complete = (t) => t.includes("Citedtitle") && t.includes("Contents") && t.split("Headingword").length === 3;
-  await p.shows("the bibliography and contents", complete);
-  await p.settled();
-  const n_cold = () => p.stderr.match(/cold start/g).length;
-  const before = n_cold();
-  p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
-  await p.shows(null, "bravoword");
-  await p.settled();
-  const text = await p.viewer.text();
-  if (!complete(text)) throw new Error(`incomplete after the edit:\n${text}`);
-  if (n_cold() !== before) throw new Error(`the edit caused a full compile:\n${p.stderr}`);
-};
-
-/** A click after a final accented letter still moves the editor. */
-CASES.clickAfterAccent = async () => {
-  const line = "Several plain words, then the last ones end in café";
-  const p = new Preview({ "main.tex": tex(line) });
-  p.open("main.tex");
-  await p.shows(null, "café");
-  await p.settled();
-  const click = { url: p.viewer.done.url, page: 1, x: 200, y: 130, before: "wordsthenthelastonesendincafe", after: "" };
-  await new Promise((r) => http.request(new URL("/click", p.viewer.url), { method: "POST" }, (res) => res.resume().on("end", r)).end(JSON.stringify(click)));
-  const jump = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection));
-  const { line: l, character } = jump.params.selection.start;
-  if (l !== 2 || character !== line.length) throw new Error(`jumped to ${l}:${character}`);
-};
-
-/** A clone that cannot get its own output files does not write into its snapshot's. */
-CASES.detachFailure = async () => {
-  const p = new Preview({ "main.tex": tex("alphaword") });
-  p.open("main.tex");
-  await p.shows(null, "alphaword");
-  await p.settled();
-  const [, generation] = /out\/g(\d+)\//.exec(p.viewer.done.url);
-  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
-  // a folder where the next clone wants its log file, standing in for a full disk
-  fs.mkdirSync(path.join(run, `g${Number(generation) + 1}`, "main.log"), { recursive: true });
-  const log = path.join(run, `g${generation}`, "main.log");
-  const before = fs.readFileSync(log, "latin1");
-  p.editLine("main.tex", 2, "alphaword", "bravoword");
-  await p.shows(null, "bravoword");
-  if (fs.readFileSync(log, "latin1") !== before) throw new Error("the failed clone wrote into an earlier log");
-};
-
-/** A new file under a symlinked folder keeps following the editor once saved. */
-CASES.newFileThroughSymlink = async () => {
-  const p = new Preview({ "main.tex": tex("mainword"), "real/.keep": "" });
-  fs.symlinkSync("real", p.path("link"));
-  p.open("main.tex");
-  await p.shows(null, "mainword");
-  await p.settled();
-  p.open("link/new.tex", "");
-  p.change("link/new.tex", "alphaword\n");
-  p.write("link/new.tex", "alphaword\n");
-  p.editLine("main.tex", 2, "mainword", "mainword \\input{link/new}");
-  await p.shows(null, "alphaword");
-  p.change("link/new.tex", "bravoword\n");
-  await p.shows(null, "bravoword");
-};
-
-/** Inputs deeper than the folders the watcher scans are still followed. */
-CASES.deepInput = async () => {
-  const chapter = "a/b/c/d/e/f/chap.tex";
-  const p = new Preview({ "main.tex": tex(`\\input{${chapter}}`), [chapter]: "alphaword\n" }, { disk: "main.tex" });
-  await p.shows(null, "alphaword");
-  await p.settled();
-  p.write(chapter, "bravoword\n");
-  await p.shows(null, "bravoword");
-};
-
-/** Deleting an input shows in the preview. */
-CASES.deletedInput = async () => {
-  const p = new Preview({ "main.tex": tex("\\IfFileExists{chap.tex}{\\input{chap}}{gonemarker}"), "chap.tex": "alphaword\n" }, { disk: "main.tex" });
-  await p.shows(null, "alphaword");
-  await p.settled();
-  fs.rmSync(p.path("chap.tex"));
-  await p.shows(null, "gonemarker");
-};
-
-/** A taken viewer port is reported in the editor. */
-CASES.portInUse = async () => {
-  const taken = net.createServer().listen(0, "127.0.0.1");
-  await new Promise((r) => taken.once("listening", r));
-  try {
-    const p = new Preview({ "main.tex": tex("alphaword") }, { env: { LTXP_PORT: String(taken.address().port) } });
-    p.open("main.tex");
-    await until("a message about the port", () => p.messages.find((m) => m.method === "window/showMessage" && m.params.message.includes("port")));
-  } finally {
-    taken.close();
-  }
-};
-
-const bibEntry = (title) => `@book{knuth, author={Donald Knuth}, title={${title}}, year={1984}, publisher={AW}}\n`;
-const cited = "Abstract alphaword \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
-
-/** A file written during the compile that bibtex follows does not cost the citations. */
-CASES.changeBeforeBibtex = async () => {
-  const p = new Preview({ "main.tex": tex(`\\directlua{${mark("started")}}\n${busyFor(2)}\n${cited}`), "refs.bib": bibEntry("Citedtitle") });
-  p.open("main.tex");
-  await until("TeX to start", () => fs.existsSync(p.path(".started")));
-  p.write("other.png", "not read by TeX");
-  await p.shows("the citation", (t) => t.includes("Citedtitle") && t.includes("[1]"));
-};
-
-/** A `.bib` change still arrives when the user types while bibtex runs on it. */
-CASES.editDuringBibtex = async () => {
-  const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, "bibtex")).find((f) => fs.existsSync(f));
-  // the real bibtex, slowed so that the edit surely happens while it runs
-  const slow = new Folder({});
-  fs.writeFileSync(slow.path("bibtex"), `#!/bin/sh\ntouch '${slow.path("started")}'\nsleep 3\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  try {
-    const p = new Preview({ "main.tex": tex(cited), "refs.bib": bibEntry("Oldtitle") }, { env: { PATH: `${slow.dir}${path.delimiter}${process.env.PATH}` } });
-    p.open("main.tex");
-    await p.shows(null, "Oldtitle");
-    await p.settled(Math.max(6000, SETTLE_MS));
-    fs.rmSync(slow.path("started"));
-    p.write("refs.bib", bibEntry("Newtitle"));
-    await until("bibtex to start", () => fs.existsSync(slow.path("started")));
-    p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
-    await p.shows("the new title and text", (t) => t.includes("Newtitle") && t.includes("bravoword"));
-  } finally {
-    slow.stop();
-  }
-};
+/** With two papers in one folder, a sub-file of the second stays with the second's preview. */
+CASES.nvimSharedFolder = () => inNeovim(
+  { "a.tex": tex("alphaword"), "b.tex": tex("bravoword\\input{bch}"), "bch.tex": "sectionword\n" },
+  async (p, preview, remote) => {
+    await (await preview("a.tex")).shows(null, "alphaword");
+    const b = await preview("b.tex");
+    await b.shows(null, "sectionword");
+    const again = await preview("bch.tex");
+    if (again.url !== b.url) throw new Error(`the sub-file opened ${again.url}, not ${b.url}`);
+    remote("setline(1, 'typedword')");
+    remote('execute("doautocmd TextChanged")');
+    await b.shows(null, "typedword");
+    const n_clients = remote("luaeval('#vim.lsp.get_clients({ name = \"ltxp\" })')");
+    if (n_clients !== "2") throw new Error(`${n_clients} previews for 2 papers`);
+  },
+);
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;

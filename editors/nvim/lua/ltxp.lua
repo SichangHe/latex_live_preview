@@ -7,6 +7,8 @@ local M = { configured = false, opts = {}, sync = true }
 
 --- By client id, the folder whose TeX buffers that client previews.
 local scopes = {}
+--- By client id, the main file it previews, once it has said.
+local mains = {}
 
 local TEX_FT = { tex = true, plaintex = true, latex = true }
 
@@ -21,18 +23,57 @@ local function notify_cursor(buf)
   client:notify("ltxp/cursor", vim.lsp.util.make_position_params(0, client.offset_encoding))
 end
 
---- Asks the server for the viewer URL and opens it in the browser, reporting failures. If the
---- client previews another paper than `buf`'s, calls `start_at` with `buf`'s paper's folder.
-local function open_preview(client, buf, start_at)
+--- Whose paper `buf` is, as `client` sees it: calls `on_reply(err, reply)` with `{ url, main }`,
+--- or `{ otherMain }` if that paper is not the one `client` previews.
+local function ask(client, buf, on_reply)
   local args = { vim.uri_from_bufnr(buf) }
-  client:request("workspace/executeCommand", { command = "ltxp.previewUrl", arguments = args }, function(err, url)
-    if not err and type(url) == "table" then
-      return start_at(vim.fs.dirname(url.otherMain))
+  client:request("workspace/executeCommand", { command = "ltxp.previewUrl", arguments = args }, on_reply)
+end
+
+--- Moves `buf` to the client previewing `main`; returns it, or nil if none does.
+local function move(buf, main)
+  for id, its_main in pairs(mains) do
+    local client = its_main == main and vim.lsp.get_client_by_id(id)
+    if client then
+      local old = client_for(buf)
+      if old then vim.lsp.buf_detach_client(buf, old.id) end
+      vim.lsp.buf_attach_client(buf, id)
+      return client
     end
-    if err or type(url) ~= "string" then
+  end
+end
+
+--- Moves the attached `buf` to another client if that one previews its paper.
+local function rehome(buf)
+  local client = client_for(buf)
+  if not client or vim.tbl_count(scopes) < 2 then return end
+  ask(client, buf, function(err, reply)
+    if not err and type(reply) == "table" and reply.otherMain and client_for(buf) == client then
+      move(buf, reply.otherMain)
+    end
+  end)
+end
+
+--- Asks the server for the viewer URL and opens it in the browser, reporting failures. If the
+--- paper of `buf` is another one, hands `buf` to the client previewing it, or calls `start_at`
+--- with that paper's folder.
+local function open_preview(client, buf, start_at)
+  ask(client, buf, function(err, reply)
+    if not err and type(reply) == "table" and reply.otherMain then
+      local other = move(buf, reply.otherMain)
+      if other then return open_preview(other, buf, start_at) end
+      return start_at(vim.fs.dirname(reply.otherMain))
+    end
+    if err or type(reply) ~= "table" then
       vim.notify("ltxp: no preview yet: " .. (err and err.message or "the file has no \\documentclass, and no main file was found"), vim.log.levels.ERROR)
       return
     end
+    mains[client.id] = reply.main
+    -- buffers of this paper may sit with an earlier client of the same folder
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(b) then rehome(b) end
+    end
+    local url = reply.url
     local _, open_err = vim.ui.open(url)
     if open_err then
       vim.notify(("ltxp: cannot open a browser (%s); open %s yourself"):format(open_err, url), vim.log.levels.WARN)
@@ -70,7 +111,10 @@ end
 local function attach(b)
   if not TEX_FT[vim.bo[b].filetype] or client_for(b) then return end
   local id = owner(vim.api.nvim_buf_get_name(b))
-  if id then vim.lsp.buf_attach_client(b, id) end
+  if id then
+    vim.lsp.buf_attach_client(b, id)
+    rehome(b)
+  end
 end
 
 --- Starts a client for `buf` whose folder is `scope`, and hands it the buffers there. With
@@ -83,6 +127,8 @@ local function start(buf, scope, own)
   end
   local previous = client_for(buf)
   if previous then vim.lsp.buf_detach_client(buf, previous.id) end
+  -- also runs when a buffer is moved back, which must not open the preview again
+  local opened = false
   local id = vim.lsp.start({
     name = "ltxp",
     cmd = cmd,
@@ -90,7 +136,8 @@ local function start(buf, scope, own)
     init_options = { openBrowser = false },
     on_attach = function(client, b)
       track_cursor(b)
-      if b == buf then
+      if b == buf and not opened then
+        opened = true
         -- a client started for this very paper has no other to switch to
         open_preview(client, b, function(dir)
           if not own then start(b, dir, true) end
@@ -99,7 +146,7 @@ local function start(buf, scope, own)
       end
     end,
     on_exit = function(code, _, client_id)
-      scopes[client_id] = nil
+      scopes[client_id], mains[client_id] = nil, nil
       if code ~= 0 then
         vim.schedule(function() vim.notify(("ltxp exited with code %d; see :LspLog"):format(code), vim.log.levels.ERROR) end)
       end
