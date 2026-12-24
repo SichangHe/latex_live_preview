@@ -107,6 +107,11 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
         the editor buffer wins
     - unchanged content (hash) is ignored, so
         tools rewriting identical files cause no loop
+    - a non-input changed while
+        TeX runs is applied after the run (`policy::Deferred`)
+        - one that changed during 3 runs in a row is taken to be written by
+            TeX's own shell-escape tools and left alone, so
+            at most 2 extra compiles
     - TeX input → incremental edit from the first changed line; `.bib`
         → bibtex/biber rerun; other → cold gen seeded with
         the last done aux files

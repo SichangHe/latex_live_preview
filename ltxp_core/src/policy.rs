@@ -1,6 +1,8 @@
 //! The server's remaining decisions, kept pure: parsing driver event lines, when to rerun TeX
 //! (and bibtex/biber) so cross-references settle, and what a file change on disk triggers.
 use crate::sched::{Event, Gen, Pid};
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use vstd::prelude::*;
 
 /// A driver event line (`GEN KIND ...`, see `engine/driver.lua`), with input files still raw
@@ -120,27 +122,29 @@ pub enum DiskChange {
     Edit(usize),
     /// a `.bib` changed: rerun bibtex/biber and recompile
     Bib,
+    /// a non-input changed while TeX ran: decide after the run (`Deferred`)
+    Later,
     /// something else the build uses (image, package) changed: recompile from scratch,
     /// seeded with the last done PDF's aux files if there is one
     Cold,
 }
 
 /// Decides what a changed file triggers. A file open in the editor is the editor's to report;
-/// unchanged content is no change; while TeX runs, a non-input written is attributed to TeX's
-/// own shell-escape tools, whose output may differ on every run, so reacting would loop.
+/// unchanged content is no change; a non-input written while TeX runs waits for the run to end,
+/// since it may be someone's change or the output of TeX's own shell-escape tools.
 /// `first_diff` is the first changed line of an input whose old text is known (else 0).
 pub fn disk_change(in_editor: bool, content_changed: bool, is_input: bool, busy: bool, is_bib: bool, first_diff: usize) -> (r: DiskChange)
     ensures
         (in_editor || !content_changed) ==> r == DiskChange::Ignore,
         r is Edit ==> is_input,
-        (!is_input && busy) ==> r == DiskChange::Ignore,
+        r == DiskChange::Later <==> (!in_editor && content_changed && !is_input && busy),
 {
     if in_editor || !content_changed {
         DiskChange::Ignore
     } else if is_input {
         DiskChange::Edit(first_diff)
     } else if busy {
-        DiskChange::Ignore
+        DiskChange::Later
     } else if is_bib {
         DiskChange::Bib
     } else {
@@ -149,6 +153,47 @@ pub fn disk_change(in_editor: bool, content_changed: bool, is_input: bool, busy:
 }
 
 } // verus!
+
+/// Runs in a row after which a file that changed during each of them is taken to be written by
+/// TeX's own tools: applying such a change would start the next run, forever.
+const MAX_DEFERRED_STREAK: u32 = 2;
+
+/// Changes to non-inputs seen while TeX ran, to apply once it is idle.
+#[derive(Debug)]
+pub struct Deferred<F> {
+    pending: HashSet<F>,
+    /// finished runs in a row during which each file changed
+    streak: HashMap<F, u32>,
+}
+
+impl<F> Default for Deferred<F> {
+    fn default() -> Self {
+        Self {
+            pending: HashSet::new(),
+            streak: HashMap::new(),
+        }
+    }
+}
+
+impl<F: Eq + Hash + Clone> Deferred<F> {
+    pub fn note(&mut self, file: F) {
+        self.pending.insert(file);
+    }
+
+    /// A run ended and no other started: the changed files to apply now.
+    pub fn after_run(&mut self) -> Vec<F> {
+        self.streak.retain(|f, _| self.pending.contains(f));
+        let streak = &mut self.streak;
+        self.pending
+            .drain()
+            .filter(|f| {
+                let n = streak.entry(f.clone()).or_insert(0);
+                *n = n.saturating_add(1);
+                *n <= MAX_DEFERRED_STREAK
+            })
+            .collect()
+    }
+}
 
 /// Index of the first line where `a` and `b` differ (their common line count if one is a
 /// prefix of the other).

@@ -11,7 +11,7 @@ mod watch;
 
 use engine::{Engine, Kind, Pdf, seed_sig};
 use ltxp_core::policy::{
-    Bib, DiskChange, Rerun, bib_tool, disk_change, first_diff_line, rerun_decision,
+    Bib, Deferred, DiskChange, Rerun, bib_tool, disk_change, first_diff_line, rerun_decision,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -198,6 +198,8 @@ struct Project {
     diagnosed: HashSet<PathBuf>,
     /// content hash of each watched file as last seen on disk
     disk_hash: HashMap<PathBuf, u64>,
+    /// non-inputs that changed during a run
+    deferred: Deferred<PathBuf>,
     /// last seen disk text of TeX inputs, to find the first changed line
     disk_text: HashMap<PathBuf, String>,
     /// argument-free text macros of the project's inputs, refreshed on each done PDF
@@ -410,6 +412,7 @@ impl Server {
             auto_reruns: 0,
             diagnosed: HashSet::new(),
             disk_hash: HashMap::new(),
+            deferred: Deferred::default(),
             disk_text: HashMap::new(),
             macros: Default::default(),
         };
@@ -480,6 +483,43 @@ impl Server {
         }
         self.publish_diagnostics(&pdf.dir);
         self.rerun_if_stale(&pdf, false);
+        self.apply_deferred();
+    }
+
+    /// Compiles again for what changed during the run that just ended.
+    fn apply_deferred(&mut self) {
+        let Some(p) = &mut self.project else { return };
+        if p.engine.busy() {
+            return;
+        }
+        let changed: Vec<PathBuf> = p
+            .deferred
+            .after_run()
+            .into_iter()
+            .filter(|f| {
+                std::fs::read(f).is_ok_and(|bytes| {
+                    let h = content_hash(&bytes);
+                    p.disk_hash.insert(f.clone(), h) != Some(h)
+                })
+            })
+            .collect();
+        let Some(done) = p.done.clone() else { return };
+        if changed.is_empty() {
+            return;
+        }
+        for f in &changed {
+            log(&format!("{} changed on disk during the run", f.display()));
+        }
+        p.auto_reruns = 0;
+        if changed
+            .iter()
+            .any(|f| f.extension().is_some_and(|e| e == "bib"))
+        {
+            // bibtex/biber, then a compile that reads the other changed files too
+            self.rerun_if_stale(&done, true);
+        } else {
+            p.engine.cold(Some(&done.dir));
+        }
     }
 
     /// Sends the errors of the run in `dir` (`-file-line-error` log lines) for project files.
@@ -715,9 +755,9 @@ impl Server {
         let Ok(bytes) = std::fs::read(&path) else {
             return;
         };
-        let mut h = DefaultHasher::new();
-        bytes.hash(&mut h);
-        let content_changed = p.disk_hash.insert(path.clone(), h.finish()) != Some(h.finish());
+        let h = content_hash(&bytes);
+        let old_hash = p.disk_hash.insert(path.clone(), h);
+        let content_changed = old_hash != Some(h);
         let is_input =
             path == p.main_tex || p.engine.reads(&path) || p.disk_text.contains_key(&path);
         let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -737,6 +777,14 @@ impl Server {
         );
         if change == DiskChange::Ignore {
             return;
+        }
+        if change == DiskChange::Later {
+            // forget this content, so that it still counts as a change after the run
+            match old_hash {
+                Some(h) => p.disk_hash.insert(path.clone(), h),
+                None => p.disk_hash.remove(&path),
+            };
+            return p.deferred.note(path);
         }
         log(&format!("{} changed on disk", path.display()));
         p.auto_reruns = 0;
@@ -846,6 +894,12 @@ impl Server {
         }
         std::process::exit(0);
     }
+}
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 /// Files whose change on disk recompiles: watched extensions, not editor backups.

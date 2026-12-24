@@ -119,6 +119,25 @@ class Preview {
     this.send({ method: "textDocument/didChange", params: { textDocument: { uri: this.uri(rel), version }, contentChanges: [{ text }] } });
   }
 
+  /** Replaces 0-based line `line`, `old` before, as an editor would. */
+  editLine(rel, line, old, text) {
+    const version = this.docs.get(rel) + 1;
+    this.docs.set(rel, version);
+    const range = { start: { line, character: 0 }, end: { line, character: old.length } };
+    this.send({ method: "textDocument/didChange", params: { textDocument: { uri: this.uri(rel), version }, contentChanges: [{ range, text }] } });
+  }
+
+  /** Waits until no compile started or finished for a while, so reruns are over. */
+  async settled(quiet_ms = 3000) {
+    let last = "";
+    let since = Date.now();
+    await until("a quiet server", () => {
+      const now = `${this.stderr.length} ${this.done?.gen}`;
+      if (now !== last) [last, since] = [now, Date.now()];
+      return this.done && Date.now() - since > quiet_ms;
+    });
+  }
+
   close(rel) {
     this.send({ method: "textDocument/didClose", params: { textDocument: { uri: this.uri(rel) } } });
   }
@@ -181,6 +200,40 @@ CASES.sibling = async () => {
   p.open("paper/linked.tex");
   p.change("paper/linked.tex", "deltaword\n");
   await p.shows(null, "deltaword");
+};
+
+/** Lua that leaves a hidden (unwatched) file in the project, telling a test how far TeX got. */
+const mark = (name) => `io.open(os.getenv("LTXP_PROJECT") .. "/.${name}", "w"):close()`;
+
+/** Keeps TeX busy for `s` seconds or more. */
+const busyFor = (s) => `\\directlua{local t = os.time() while os.time() - t <= ${s} do end}`;
+
+/** A data file changed while TeX runs reaches the preview. */
+CASES.changeDuringRun = async () => {
+  const data = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/data.csv") tex.sprint(f:read("l")) f:close() ${mark("read")}}`;
+  const doc = `\\documentclass{article}\n\\begin{document}\nalphaword\n\n${data}\n\n${busyFor(3)}\n\\end{document}\n`;
+  const p = new Preview({ "main.tex": doc, "data.csv": "olddata\n" });
+  p.open("main.tex");
+  await p.shows(null, "olddata");
+  await p.settled(8000);
+  fs.rmSync(p.path(".read"));
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await until("TeX to read the data", () => fs.existsSync(p.path(".read")));
+  p.write("data.csv", "newdata\n");
+  await p.shows(null, (t) => t.includes("newdata") && t.includes("bravoword"));
+};
+
+/** A file that TeX's own tools rewrite differently on every run does not compile forever. */
+CASES.toolOutput = async () => {
+  const doc = tex(`alphaword\n\n\\directlua{os.execute("date +" .. string.char(37, 115, 37, 78) .. " > stamp.csv")}\n${busyFor(1)}`);
+  const p = new Preview({ "main.tex": doc });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  await sleep(12_000);
+  const n_runs = () => p.stderr.match(/cold start|resume after/g).length;
+  const before = n_runs();
+  await sleep(5000);
+  if (n_runs() !== before || before > 4) throw new Error(`compiles again and again:\n${p.stderr}`);
 };
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
