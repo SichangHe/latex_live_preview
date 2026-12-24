@@ -120,6 +120,7 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
 - disk changes (`ltxp/src/watch.rs`):
     polls mtime+size every 300 ms under the project dir (non-hidden, depth ≤ 4,
     ≤ 512 dirs); portable to macOS
+    - files TeX has read are polled wherever they are
     - only watched extensions; files open in the editor are skipped, since
         the editor buffer wins
     - unchanged content (hash) is ignored, so

@@ -293,7 +293,9 @@ impl Server {
                 let Some(p) = &mut self.project else { return };
                 let pdf = p.engine.on_event(&line);
                 for f in p.engine.take_new_inputs() {
-                    if !f.starts_with(&p.root) && !f.to_string_lossy().contains("/texmf") {
+                    // inside `root` too: the watcher does not scan deep or huge trees fully
+                    let outside = !f.starts_with(&p.root);
+                    if (outside || watched(&f)) && !f.to_string_lossy().contains("/texmf") {
                         let _ = p.watch_extra.send(f.clone());
                     }
                     if let Ok(t) = std::fs::read_to_string(&f) {

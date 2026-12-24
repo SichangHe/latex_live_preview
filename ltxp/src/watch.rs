@@ -17,6 +17,13 @@ fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u
     while let Some((dir, depth)) = stack.pop() {
         n_dirs += 1;
         if n_dirs > MAX_DIRS {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let root = root.display();
+                crate::log(&format!(
+                    "{root} has over {MAX_DIRS} folders; not watching all"
+                ));
+            });
             break;
         }
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -61,8 +68,9 @@ pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, t
         loop {
             std::thread::sleep(POLL);
             for p in extra.try_iter() {
+                // keep an older stamp: the file may have changed since the last poll
                 if let Some(s) = stamp(&p) {
-                    seen.insert(p.clone(), s);
+                    seen.entry(p.clone()).or_insert(s);
                 }
                 extras.push(p);
             }

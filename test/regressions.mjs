@@ -441,6 +441,16 @@ CASES.newFileThroughSymlink = async () => {
   await p.shows(null, "bravoword");
 };
 
+/** Inputs deeper than the folders the watcher scans are still followed. */
+CASES.deepInput = async () => {
+  const chapter = "a/b/c/d/e/f/chap.tex";
+  const p = new Preview({ "main.tex": tex(`\\input{${chapter}}`), [chapter]: "alphaword\n" }, { disk: "main.tex" });
+  await p.shows(null, "alphaword");
+  await p.settled();
+  p.write(chapter, "bravoword\n");
+  await p.shows(null, "bravoword");
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {
