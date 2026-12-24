@@ -88,4 +88,28 @@ async function run() {
   }, 10000);
 }
 
-module.exports = { run };
+/** Text of the latest PDF of the preview now running, or "" if there is none. */
+async function shown() {
+  const url = await new Promise((resolve) => {
+    let last = null;
+    const req = http.get(`${BASE}/events`, (res) => res.on("data", (c) => {
+      for (const m of c.toString().matchAll(/^data: (.*)$/gm)) {
+        const e = JSON.parse(m[1]);
+        if (e.type === "pdf" && e.kind === "done") last = e.url;
+      }
+    }));
+    req.on("error", () => resolve(last));
+    setTimeout(() => {
+      req.destroy();
+      resolve(last);
+    }, 500);
+  });
+  return url ? pdfText(await get(BASE + url)) : "";
+}
+
+module.exports = {
+  run: async () => {
+    await run();
+    await require("./second_paper.cjs").run({ until, sleep, shown });
+  },
+};

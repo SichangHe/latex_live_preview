@@ -177,6 +177,36 @@ fn match_in(c: &Click, text: &str, line: usize) -> Option<(usize, usize, usize)>
     }
 }
 
+/// For a cursor at byte `off` right after printed text: the punctuation between the last letter
+/// and the cursor. The mark then belongs right after that text, not before the next letter,
+/// which may be in another paragraph. None if the cursor is elsewhere.
+fn end_of_text(text: &str, off: usize, macros: &Macros) -> Option<String> {
+    let lo = text.floor_char_boundary(off.saturating_sub(4 * CONTEXT_CHARS));
+    let (head, rest) = (&text[lo..off], &text[off..]);
+    if head.ends_with(char::is_whitespace) || rest.starts_with(|c: char| !c.is_whitespace()) {
+        return None;
+    }
+    let last = *source_letters(head, macros).1.last()?;
+    let tail: String = head[last..].chars().skip(1).collect();
+    let mut lines = rest.lines();
+    let ends_paragraph = lines.next().is_none_or(|l| l.trim().is_empty())
+        && lines
+            .next()
+            .is_none_or(|l| l.trim().is_empty() || l.trim_start().starts_with('\\'));
+    if tail.contains("\\end") || head[last..].starts_with('\\') {
+        None
+    } else if tail.contains('\\') {
+        // a citation or reference, whose printed form is unknown
+        ends_paragraph.then(String::new)
+    } else {
+        Some(
+            tail.chars()
+                .filter(|c| !c.is_whitespace() && !"{}$".contains(*c))
+                .collect(),
+        )
+    }
+}
+
 /// Source position to the PDF boxes SyncTeX gives for it, plus the source letters around it.
 /// The viewer searches the boxes' pages (then all pages) for those letters, since SyncTeX can
 /// point to the wrong lines or page.
@@ -243,5 +273,6 @@ pub fn forward(
         "records": records,
         "before": before,
         "after": after,
+        "end": end_of_text(text, off, macros),
     }))
 }

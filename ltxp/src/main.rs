@@ -182,6 +182,7 @@ fn main() {
     });
     let mut srv = Server {
         cursor: None,
+        first: None,
         open_browser: true,
         tx,
         lsp: lsp_mode,
@@ -375,6 +376,9 @@ struct Server {
     /// last editor cursor (uri, position), shown again when a viewer connects or a first PDF
     /// is ready, so the preview opens at the cursor
     cursor: Option<(String, Value)>,
+    /// file whose paper to preview, though the editor may open files of other papers before it;
+    /// from `initializationOptions.preview`, until that file is open
+    first: Option<PathBuf>,
     /// ask the editor to open the viewer when a project starts; clients that open it
     /// themselves pass `initializationOptions.openBrowser = false`
     open_browser: bool,
@@ -1166,6 +1170,14 @@ impl Server {
     /// An editor buffer changed from 0-based `first_line` on.
     fn on_edit(&mut self, file: &Path, first_line: usize) {
         let Some(p) = &mut self.project else {
+            if self
+                .first
+                .as_ref()
+                .is_some_and(|f| !self.docs.contains_key(f))
+            {
+                return;
+            }
+            let file = &self.first.take().unwrap_or_else(|| file.to_path_buf());
             let main = self.docs.get(file).and_then(|t| find_main(file, t));
             return main.into_iter().for_each(|m| self.start_project(m));
         };
@@ -1258,6 +1270,7 @@ impl Server {
         match method {
             "initialize" => {
                 self.open_browser = params["initializationOptions"]["openBrowser"].as_bool().unwrap_or(true);
+                self.first = params["initializationOptions"]["preview"].as_str().map(uri2path);
                 self.send(json!({ "id": id, "result": {
                 "capabilities": {
                     "textDocumentSync": { "openClose": true, "change": 2, "save": true },
@@ -1326,12 +1339,12 @@ impl Server {
                             log.map_or(Value::Null, |l| l.display().to_string().into())
                         })
                     }
-                    // with a document URI: `{ "url", "main" }`, or `{ "otherMain" }` if it is of
-                    // another paper
+                    // with a document URI: `{ "url", "main" }`, or `{ "otherMain", "main" }` if it
+                    // is of another paper than `main`
                     Some("ltxp.previewUrl") => result = self.project.as_ref().map_or(Value::Null, |p| {
                         let file = params["arguments"][0].as_str().map(uri2path);
                         match file.and_then(|f| self.other_main(p, &f)) {
-                            Some(main) => json!({ "otherMain": main }),
+                            Some(main) => json!({ "otherMain": main, "main": p.main_tex }),
                             None if params["arguments"][0].is_string() => {
                                 json!({ "url": p.url, "main": p.main_tex })
                             }

@@ -30,6 +30,8 @@ function sendCursor(editor) {
   });
 }
 
+const PREVIEW_THIS = "Preview this paper instead";
+
 async function openPreview() {
   const editor = vscode.window.activeTextEditor;
   if (!editor || !TEX.includes(editor.document.languageId)) {
@@ -42,7 +44,12 @@ async function openPreview() {
     }
     client = new LanguageClient("ltxp", "ltxp", { command, args: [] }, {
       documentSelector: TEX.map((language) => ({ scheme: "file", language })),
-      initializationOptions: { openBrowser: false },
+      initializationOptions: {
+        openBrowser: false,
+        // Other open files may belong to other papers. The server never sees an unsaved
+        // (untitled:) file, and would wait for it forever.
+        preview: editor.document.uri.scheme === "file" ? editor.document.uri.toString() : undefined,
+      },
     });
     try {
       await client.start();
@@ -50,7 +57,18 @@ async function openPreview() {
       return vscode.window.showErrorMessage(`ltxp: cannot start ${command}: ${e.message ?? e}`);
     }
   }
-  const url = await client.sendRequest("workspace/executeCommand", { command: "ltxp.previewUrl", arguments: [] });
+  const reply = await client.sendRequest("workspace/executeCommand", {
+    command: "ltxp.previewUrl",
+    arguments: [editor.document.uri.toString()],
+  });
+  if (reply?.otherMain) {
+    const why = `ltxp: this file belongs to ${reply.otherMain}, but the preview shows ${reply.main}. VS Code can preview one paper at a time.`;
+    if ((await vscode.window.showWarningMessage(why, PREVIEW_THIS)) !== PREVIEW_THIS) return;
+    await client.stop();
+    await vscode.window.showTextDocument(editor.document, editor.viewColumn);
+    return openPreview();
+  }
+  const url = reply?.url;
   if (typeof url !== "string") {
     return vscode.window.showErrorMessage("ltxp: no preview: the file has no \\documentclass, and no main file was found");
   }

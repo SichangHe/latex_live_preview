@@ -256,6 +256,16 @@ async function bestPage(list, before, after, hints, maxSkip = 0) {
   return best;
 }
 
+/** Offset in `text` after the last letter before `at` and up to `nPunctuation` signs that follow
+ * it; 0 if there is no letter. */
+function endOfText(text, at, nPunctuation) {
+  const last = /([\p{L}\p{N}]\p{M}*)[^\p{L}\p{N}]*$/u.exec(text.slice(0, at));
+  if (!last) return 0;
+  const stop = last.index + last[1].length;
+  const signs = /^[^\p{L}\p{N}\s]*/u.exec(text.slice(stop, stop + nPunctuation))[0];
+  return stop + signs.length;
+}
+
 let revealSeq = 0;
 /** Last reveal request and the page its marker is on, to restore the marker after redraws. */
 let lastReveal = null;
@@ -264,7 +274,10 @@ let markerPage = null;
  * they can be off by lines or pages, so their pages and neighbors are searched first, then
  * all pages. Without a confident match, highlights SyncTeX's first box instead of guessing. */
 async function reveal(msg, scroll = true) {
-  const { page, box, records, before, after } = msg;
+  const { page, box, records, before, end } = msg;
+  // after the end of a word or paragraph, what comes next may be far away: match what is before
+  const atEnd = typeof end === "string" && before.length >= MIN_MATCH;
+  const after = atEnd ? "" : msg.after;
   lastReveal = msg;
   // before the first PDF has loaded, `load` replays this once pages exist
   if (pages.length <= 1) return;
@@ -305,14 +318,17 @@ async function reveal(msg, scroll = true) {
   }
   const m = need && text ? matchText(text, before, after, prefer, rec ? ANCHOR_SKIP : 0) : { score: -1 };
   if (m.score >= need && need) {
-    const g = m.pos;
+    // at an end, the mark goes to the right of the character before `stop`
+    const stop = atEnd ? endOfText(text, m.pos, end.length) : 0;
+    const g = stop ? stop - 1 : m.pos;
     const k = starts.findLastIndex((st) => st <= g);
     const range = document.createRange();
     const tn = spans[k].firstChild;
     range.setStart(tn, Math.min(g - starts[k], tn.length));
+    if (stop) range.setEnd(tn, Math.min(stop - starts[k], tn.length));
     const cr = range.getClientRects()[0] ?? spans[k].getBoundingClientRect();
     marker.className = "marker caret";
-    Object.assign(marker.style, { left: `${cr.left - pr.left}px`, top: `${cr.top - pr.top}px`, height: `${cr.height}px` });
+    Object.assign(marker.style, { left: `${(stop ? cr.right : cr.left) - pr.left}px`, top: `${cr.top - pr.top}px`, height: `${cr.height}px` });
   } else {
     const b = recs[0].box;
     marker.className = "marker box";

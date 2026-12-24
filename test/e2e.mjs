@@ -54,7 +54,7 @@ await sleep(1500);
 if (lua("#vim.lsp.get_clients()") !== 0) fail("ltxp started without :LtxpPreview");
 // the preview must open at the cursor: put it on a line far into the file first
 const startLine = Math.floor(lua("vim.api.nvim_buf_line_count(0)") * 0.8);
-const startWord = fs.readFileSync(texFile, "utf8").split("\n")[startLine - 1].match(/[A-Za-z]{5,}/)?.[0];
+const startWord = fs.readFileSync(texFile, "utf8").split("\n")[startLine - 1].match(/(?<![\\A-Za-z])[A-Za-z]{5,}/)?.[0];
 lua(`vim.api.nvim_win_set_cursor(0, {${startLine}, 0})`);
 keys(":LtxpPreview<CR>");
 const url = await waitFor(() => lua("vim.g.ltxp_url"), 20000, "viewer url");
@@ -217,6 +217,35 @@ for (const pickIdx of fwdPicks) {
   if (ok === "ok") fwdExact++;
   else if (ok === "box") fwdBox++;
   else fail(`forward ${m[0]}[2] line ${li + 1}: ${ok} after ${Date.now() - tFwd} ms`);
+}
+
+// end of a paragraph: the caret must be right after its last printed character
+const endLine = lines.findIndex((l, i) => i > 3 && !/[\\%$]/.test(l) && new RegExp(`(?<![A-Za-z])${WORD}\\.?$`).test(l) && lines[i + 1]?.trim() === "");
+if (endLine >= 0) {
+  const [w] = new RegExp(`${WORD}\\.?$`).exec(lines[endLine]);
+  lua(`vim.api.nvim_win_set_cursor(0, {${endLine + 1}, 0})`);
+  await sleep(500);
+  await page.evaluate(() => document.querySelectorAll(".marker").forEach((x) => x.remove()));
+  keys("A");
+  const at = await page.waitForFunction((w) => {
+    const mk = document.querySelector(".marker");
+    if (!mk) return null;
+    if (!mk.classList.contains("caret")) return "a box";
+    const mr = mk.getBoundingClientRect();
+    for (const s of mk.parentElement.querySelectorAll(".textLayer span:not(:has(span))")) {
+      const i = s.textContent.indexOf(w);
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(s.firstChild, i + w.length - 1);
+      r.setEnd(s.firstChild, i + w.length);
+      const cr = r.getBoundingClientRect();
+      return Math.abs(cr.right - mr.left) < 2 && Math.abs(cr.top - mr.top) < 4 ? "ok" : `off by ${(mr.left - cr.right).toFixed(1)},${(mr.top - cr.top).toFixed(1)}`;
+    }
+    return "word not on marker page";
+  }, w, { timeout: 5000 }).then((h) => h.jsonValue()).catch(() => "no marker");
+  keys("<Esc>");
+  if (at !== "ok") fail(`end of paragraph "${w}" line ${endLine + 1}: ${at}`);
+  else console.log("end of paragraph: ok");
 }
 
 // math: cursor inside `$...$`; the caret must sit at the edge of the word just before or just
