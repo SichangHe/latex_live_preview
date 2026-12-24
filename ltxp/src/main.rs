@@ -851,6 +851,11 @@ impl Server {
                 let Some(p) = &mut self.project else { return };
                 let disk = std::fs::read_to_string(&file).unwrap_or_default();
                 p.engine.drop_shadow(&file);
+                // TeX reads the disk from here on: later changes there count against this
+                if let Some(seen) = p.disk_text.get_mut(&file) {
+                    seen.clone_from(&disk);
+                    p.disk_hash.insert(file.clone(), content_hash(disk.as_bytes()));
+                }
                 if disk != text {
                     p.engine.edit(&file, first_diff_line(&text, &disk) + 1);
                 }

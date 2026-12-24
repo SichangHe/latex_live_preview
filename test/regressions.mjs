@@ -236,6 +236,23 @@ CASES.toolOutput = async () => {
   if (n_runs() !== before || before > 4) throw new Error(`compiles again and again:\n${p.stderr}`);
 };
 
+/** A closed file put back on disk to what it was before it was edited shows as that. */
+CASES.revertAfterClose = async () => {
+  const p = new Preview({ "main.tex": tex("\\input{chap}"), "chap.tex": "alphaword\n" });
+  p.open("main.tex");
+  p.open("chap.tex");
+  await p.shows(null, "alphaword");
+  await p.settled();
+  p.editLine("chap.tex", 0, "alphaword", "bravoword");
+  p.write("chap.tex", "bravoword\n");
+  await p.shows(null, "bravoword");
+  await p.settled();
+  p.close("chap.tex");
+  await sleep(1000);
+  p.write("chap.tex", "alphaword\n");
+  await p.shows(null, "alphaword");
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {
