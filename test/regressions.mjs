@@ -26,25 +26,95 @@ async function until(what, get, ms = WAIT_MS) {
 
 const tex = (body, preamble = "") => `\\documentclass{article}\n${preamble}\\begin{document}\n${body}\n\\end{document}\n`;
 
+/** A temporary git repository with `files`. */
+class Folder {
+  constructor(files) {
+    this.dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-reg-")));
+    fs.mkdirSync(path.join(this.dir, ".git"));
+    for (const [rel, content] of Object.entries(files)) this.write(rel, content);
+  }
+
+  path(rel) {
+    return path.join(this.dir, rel);
+  }
+
+  write(rel, content) {
+    fs.mkdirSync(path.dirname(this.path(rel)), { recursive: true });
+    fs.writeFileSync(this.path(rel), content);
+  }
+
+  stop() {
+    fs.rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+/** A browser tab, more or less. */
+class Viewer {
+  /** Follows the preview at `url`, saving PDFs to `scratch`. */
+  constructor(url, scratch) {
+    this.url = url;
+    this.scratch = scratch;
+    this.done = null;
+    let buf = "";
+    this.sse = http.get(new URL("/events", url), (res) => {
+      res.on("data", (c) => {
+        buf += c;
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const line of lines.filter((l) => l.startsWith("data: "))) {
+          const msg = JSON.parse(line.slice(6));
+          if (msg.type === "pdf" && msg.kind === "done") this.done = msg;
+          if (msg.type === "errors") this.errors = msg;
+        }
+      });
+    });
+    this.sse.on("error", () => {});
+  }
+
+  /** Text of the latest complete PDF, or null. */
+  async text() {
+    if (!this.done) return null;
+    const data = await new Promise((resolve, reject) => http.get(new URL(this.done.url, this.url), (res) => {
+      const parts = [];
+      res.on("data", (d) => parts.push(d)).on("end", () => resolve(res.statusCode === 200 ? Buffer.concat(parts) : null));
+    }).on("error", reject));
+    if (!data) return null;
+    const pdf = this.scratch;
+    fs.writeFileSync(pdf, data);
+    try {
+      return execFileSync("pdftotext", [pdf, "-"], { stdio: ["ignore", "pipe", "ignore"] }).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  /** Waits for a complete PDF whose text satisfies `ok`. */
+  shows(what, ok, ms) {
+    const want = typeof ok === "string" ? (t) => t.includes(ok) : ok;
+    return until(`a PDF with ${what ?? ok}`, async () => {
+      const t = await this.text();
+      return t !== null && want(t) && t;
+    }, ms);
+  }
+}
+
 /** A project folder with `files`, and an `ltxp` language server on it (or `ltxp MAIN` if `disk`). */
 class Preview {
   static all = [];
 
   constructor(files, { disk, env = {} } = {}) {
     Preview.all.push(this);
-    this.dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-reg-")));
-    fs.mkdirSync(path.join(this.dir, ".git"));
-    for (const [rel, content] of Object.entries(files)) this.write(rel, content);
+    this.folder = new Folder(files);
+    this.dir = this.folder.dir;
     this.docs = new Map();
     this.messages = [];
-    this.done = null;
     this.stderr = "";
     this.id = 0;
     this.server = spawn(BIN, disk ? [this.path(disk)] : [], { env: { ...process.env, ...env } });
     this.server.stderr.on("data", (c) => {
       this.stderr += c;
       const url = /viewer at (\S+)/.exec(this.stderr)?.[1];
-      if (url && !this.url) this.listen(url);
+      if (url && !this.viewer) this.viewer = new Viewer(url, this.path(".preview.pdf"));
     });
     let buf = Buffer.alloc(0);
     this.server.stdout.on("data", (c) => {
@@ -67,26 +137,8 @@ class Preview {
     }
   }
 
-  listen(url) {
-    this.url = url;
-    let buf = "";
-    this.sse = http.get(new URL("/events", url), (res) => {
-      res.on("data", (c) => {
-        buf += c;
-        const lines = buf.split("\n");
-        buf = lines.pop();
-        for (const line of lines.filter((l) => l.startsWith("data: "))) {
-          const msg = JSON.parse(line.slice(6));
-          if (msg.type === "pdf" && msg.kind === "done") this.done = msg;
-          if (msg.type === "errors") this.errors = msg;
-        }
-      });
-    });
-    this.sse.on("error", () => {});
-  }
-
   path(rel) {
-    return path.join(this.dir, rel);
+    return this.folder.path(rel);
   }
 
   uri(rel) {
@@ -94,8 +146,7 @@ class Preview {
   }
 
   write(rel, content) {
-    fs.mkdirSync(path.dirname(this.path(rel)), { recursive: true });
-    fs.writeFileSync(this.path(rel), content);
+    this.folder.write(rel, content);
   }
 
   read(rel) {
@@ -132,9 +183,9 @@ class Preview {
     let last = "";
     let since = Date.now();
     await until("a quiet server", () => {
-      const now = `${this.stderr.length} ${this.done?.gen}`;
+      const now = `${this.stderr.length} ${this.viewer?.done?.gen}`;
       if (now !== last) [last, since] = [now, Date.now()];
-      return this.done && Date.now() - since > quiet_ms;
+      return this.viewer?.done && Date.now() - since > quiet_ms;
     });
   }
 
@@ -148,38 +199,17 @@ class Preview {
     return (await until(method, () => this.messages.find((m) => m.id === id && !m.method))).result;
   }
 
-  /** Text of the latest complete PDF, or null. */
-  async text() {
-    if (!this.done) return null;
-    const data = await new Promise((resolve, reject) => http.get(new URL(this.done.url, this.url), (res) => {
-      const parts = [];
-      res.on("data", (d) => parts.push(d)).on("end", () => resolve(res.statusCode === 200 ? Buffer.concat(parts) : null));
-    }).on("error", reject));
-    if (!data) return null;
-    const pdf = this.path(".preview.pdf");
-    fs.writeFileSync(pdf, data);
-    try {
-      return execFileSync("pdftotext", [pdf, "-"], { stdio: ["ignore", "pipe", "ignore"] }).toString();
-    } catch {
-      return null;
-    }
-  }
-
-  /** Waits for a complete PDF whose text satisfies `ok`. */
-  shows(what, ok, ms) {
-    const want = typeof ok === "string" ? (t) => t.includes(ok) : ok;
-    return until(`a PDF with ${what ?? ok}`, async () => {
-      const t = await this.text();
-      return t !== null && want(t) && t;
-    }, ms);
+  async shows(what, ok) {
+    await until("the preview server", () => this.viewer);
+    return this.viewer.shows(what, ok);
   }
 
   async stop() {
-    this.sse?.destroy();
+    this.viewer?.sse.destroy();
     const exited = new Promise((r) => (this.server.exitCode === null && this.server.signalCode === null ? this.server.once("exit", r) : r()));
     this.server.kill("SIGTERM");
     await exited;
-    fs.rmSync(this.dir, { recursive: true, force: true });
+    this.folder.stop();
   }
 }
 
@@ -283,6 +313,49 @@ CASES.longPathError = async () => {
   const { params } = await until("a diagnostic in the chapter", found);
   const [d] = params.diagnostics;
   if (d.range.start.line !== 0 || !d.message.startsWith("Undefined control sequence")) throw new Error(`wrong diagnostic ${JSON.stringify(d)}`);
+};
+
+/** In Neovim, previewing a second paper of the same repository shows that paper. */
+CASES.nvimSecondPaper = async () => {
+  const p = new Folder({
+    "a/main.tex": tex("alphaword\\input{sec}"),
+    "a/sec.tex": "sectionword\n",
+    "b/main.tex": tex("bravoword"),
+    "init.lua": `vim.opt.rtp:prepend(${JSON.stringify(path.join(ROOT, "editors/nvim"))})
+vim.cmd("filetype plugin on")
+vim.ui.open = function(url) vim.g.opened = url return {} end
+require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })`,
+  });
+  const sock = p.path(".nvim.sock");
+  const nvim = spawn("nvim", ["--headless", "--listen", sock, "-u", p.path("init.lua")], { cwd: p.dir, stdio: "ignore" });
+  const remote = (...args) => execFileSync("nvim", ["--server", sock, ...args], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  /** Previews `rel` and follows the page that opens. */
+  const preview = async (rel) => {
+    remote("--remote-expr", `execute("let g:opened = '' | edit ${p.path(rel)} | LtxpPreview")`);
+    const url = await until(`a preview of ${rel}`, () => remote("--remote-expr", "get(g:, 'opened', '')").trim());
+    return new Viewer(url, p.path(".preview.pdf"));
+  };
+  const viewers = [];
+  try {
+    await until("Neovim", () => fs.existsSync(sock));
+    const shows = async (rel, word) => {
+      const v = await preview(rel);
+      viewers.push(v);
+      await v.shows(null, word);
+      return v.url;
+    };
+    const a = await shows("a/main.tex", "alphaword");
+    const b = await shows("b/main.tex", "bravoword");
+    if (a === b) throw new Error("both papers have one preview");
+    if ((await shows("a/sec.tex", "sectionword")) !== a) throw new Error("a sub-file of the first paper left its preview");
+    if ((await shows("b/main.tex", "bravoword")) !== b) throw new Error("previewing again started another preview");
+  } finally {
+    for (const v of viewers) v.sse.destroy();
+    const exited = new Promise((r) => nvim.once("exit", r));
+    nvim.kill("SIGTERM");
+    await exited;
+    await p.stop();
+  }
 };
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);

@@ -910,7 +910,14 @@ impl Server {
                             log.map_or(Value::Null, |l| l.display().to_string().into())
                         })
                     }
-                    Some("ltxp.previewUrl") => result = self.project.as_ref().map_or(Value::Null, |p| p.url.clone().into()),
+                    // with a document URI: `{ "otherMain": PATH }` if it is of another paper
+                    Some("ltxp.previewUrl") => result = self.project.as_ref().map_or(Value::Null, |p| {
+                        let file = params["arguments"][0].as_str().map(uri2path);
+                        match file.and_then(|f| self.other_main(p, &f)) {
+                            Some(main) => json!({ "otherMain": main }),
+                            None => p.url.clone().into(),
+                        }
+                    }),
                     _ => {}
                 }
                 self.send(json!({ "id": id, "result": result }));
@@ -921,6 +928,16 @@ impl Server {
             _ if !id.is_null() => self.send(json!({ "id": id, "error": { "code": -32601, "message": format!("unsupported: {method}") } })),
             _ => {}
         }
+    }
+
+    /// The main file of `file` if `p` does not preview it: it is not part of `p`'s project and
+    /// has another main file.
+    fn other_main(&self, p: &Project, file: &Path) -> Option<PathBuf> {
+        if file == p.main_tex || p.engine.reads(file) || p.disk_text.contains_key(file) {
+            return None;
+        }
+        let text = read_text(&self.docs, file)?;
+        find_main(file, &text).filter(|main| *main != p.main_tex)
     }
 
     /// Kills all TeX processes and removes scratch files.

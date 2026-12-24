@@ -55,7 +55,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Open any `.tex` file of your project in your editor, then start the preview. Nothing runs until you do:
 
-- **Neovim**: `:LtxpPreview` starts it; `:LtxpStop`, `:LtxpLog` (LaTeX log), `:LtxpSync` (toggle following the cursor)
+- **Neovim**: `:LtxpPreview` starts it; `:LtxpStop`, `:LtxpLog` (LaTeX log), `:LtxpSync` (toggle following the cursor). In a second paper of the same repository, `:LtxpPreview` opens its own preview
 - **VS Code / VSCodium**: command "ltxp: Open preview"; also "Stop preview", "Open LaTeX log", "Toggle preview following the cursor"
 - **Emacs**: `M-x ltxp-preview`; `M-x ltxp-stop`, `M-x ltxp-log`, `M-x ltxp-toggle-sync`
 - **No editor**: `ltxp main.tex` runs in the foreground until Ctrl-C. It opens your browser and prints the preview URL (`viewer at http://...`). It recompiles whenever you save a file in the project.
