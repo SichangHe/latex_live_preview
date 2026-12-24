@@ -93,6 +93,9 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
     SyncTeX workers send it `Msg`s
 - SIGTERM/SIGHUP/SIGINT and stdin EOF kill all process groups and
     remove the run dir
+- a guard shell per engine kills the process groups when
+    ltxp dies without the chance to (SIGKILL, out of memory):
+    its input is a pipe that ends with ltxp. The run dir then stays
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this

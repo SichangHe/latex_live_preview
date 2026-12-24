@@ -120,7 +120,7 @@ async function followLinks(name, env) {
   return found;
 }
 
-const parts = process.argv[3] ?? "123456";
+const parts = process.argv[3] ?? "1234567";
 // 1. A folder that is shared from the start.
 const python = (code) => `python3 -c "${code}"`;
 const connect = (socket) => python(`import socket;s=socket.socket(${socket});s.connect(('127.0.0.1',${port}));print('REACHED')`);
@@ -271,6 +271,27 @@ const open = await followLinks("open", { LTXP_SANDBOX: "off" });
 check("control: unlocked, ltxp follows the links", open.planted && open.reran && open.served && open.copied && open.overwritten, JSON.stringify(open));
 const locked = await followLinks("locked", {});
 check("locked, it follows none", locked.planted && locked.reran && !locked.served && !locked.copied && !locked.overwritten, JSON.stringify(locked));
+}
+
+// 7. LaTeX does not outlive an ltxp that is killed outright.
+if (parts.includes("7")) {
+const alive = () => readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).filter((pid) => {
+  try {
+    return readFileSync(`/proc/${pid}/environ`, "utf8").includes(`\0LTXP_RUN=${runs}/`);
+  } catch {
+    return false;
+  }
+});
+for (const [name, body] of [["endless", "\\loop\\iftrue\\repeat"], ["snapshots", "One\\newpage Two\\newpage Three"]])
+  for (const shared of [false, true]) {
+    child = run(ltxp, [join(project(`killed-${name}-${shared}`, body, shared), "main.tex")]);
+    const what = `${name}, ${shared ? "locked" : "unlocked"}: LaTeX`;
+    check(`${what} runs`, await until("LaTeX", () => alive().length > 0));
+    await sleep(1500);
+    child.kill("SIGKILL");
+    check(`${what} ends when ltxp is killed`, await until("no LaTeX", () => alive().length === 0, 5000));
+    for (const pid of alive()) process.kill(pid, "SIGKILL");
+  }
 }
 
 await finish();

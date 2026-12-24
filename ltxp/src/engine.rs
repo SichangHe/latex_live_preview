@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -45,6 +45,7 @@ pub struct Engine {
     sched: Scheduler<PathBuf>,
     /// process groups of cold gens; every snapshot, clone and finisher is inside one
     groups: Vec<i32>,
+    guard: Option<Guard>,
     /// canonical path of each raw path TeX reported
     canonical: HashMap<String, PathBuf>,
     new_inputs: Vec<PathBuf>,
@@ -76,6 +77,41 @@ pub fn seed_sig(dir: &Path) -> u64 {
 
 fn kill(pid: i32) {
     unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+/// A shell that kills the TeX process groups once ltxp is gone: killed with SIGKILL or out of
+/// memory, ltxp cannot do it, and a document in an endless loop would run on forever.
+struct Guard(Child);
+
+impl Guard {
+    fn new() -> std::io::Result<Self> {
+        // The end of its input is the end of ltxp.
+        let script =
+            r#"while read -r g; do gs="$gs $g"; done; for g in $gs; do kill -9 "-$g"; done"#;
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // out of reach of a signal to ltxp's own group
+            .process_group(0)
+            .spawn()
+            .map(Self)
+    }
+
+    fn watch(&mut self, group: i32) -> std::io::Result<()> {
+        self.0
+            .stdin
+            .as_mut()
+            .map_or(Ok(()), |stdin| writeln!(stdin, "{group}"))
+    }
+
+    /// Ends it without killing anything.
+    fn dismiss(mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 impl Engine {
@@ -118,6 +154,7 @@ impl Engine {
             tx,
             sched: Scheduler::new(max_snaps),
             groups: vec![],
+            guard: None,
             canonical: HashMap::new(),
             new_inputs: vec![],
             inside,
@@ -256,12 +293,24 @@ impl Engine {
             Ok(child) => {
                 let pid = child.id() as i32;
                 self.groups.push(pid);
+                self.guard(pid);
                 std::thread::spawn(move || drop(child.wait_with_output()));
                 crate::log(&format!("gen {generation}: cold start"));
                 let a = self.sched.started(generation, pid);
                 self.act(a);
             }
             Err(e) => crate::log(&format!("gen {generation}: cannot start lualatex: {e}")),
+        }
+    }
+
+    /// Has `group` killed should ltxp die without a chance to do it.
+    fn guard(&mut self, group: i32) {
+        let watched = match &mut self.guard {
+            Some(guard) => guard.watch(group),
+            none => Guard::new().and_then(|guard| none.insert(guard).watch(group)),
+        };
+        if let Err(e) = watched {
+            crate::log(&format!("LaTeX may outlive a killed ltxp: {e}"));
         }
     }
 
@@ -370,6 +419,9 @@ impl Engine {
         self.sched.close();
         for g in self.groups.drain(..) {
             kill(-g);
+        }
+        if let Some(guard) = self.guard.take() {
+            guard.dismiss();
         }
     }
 }
