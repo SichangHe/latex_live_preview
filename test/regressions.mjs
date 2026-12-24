@@ -377,6 +377,24 @@ CASES.includeSubfolder = async () => {
   await p.shows("the edit, reference and citation", complete("deltaword"));
 };
 
+/** An incremental compile keeps the bibliography and table of contents, without a full one. */
+CASES.incrementalKeepsAux = async () => {
+  const body = "Abstract alphaword \\cite{knuth}.\n\n\\tableofcontents\n\\section{Headingword}\nText.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
+  const p = new Preview({ "main.tex": tex(body), "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n" });
+  p.open("main.tex");
+  const complete = (t) => t.includes("Citedtitle") && t.includes("Contents") && t.split("Headingword").length === 3;
+  await p.shows("the bibliography and contents", complete);
+  await p.settled();
+  const n_cold = () => p.stderr.match(/cold start/g).length;
+  const before = n_cold();
+  p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
+  await p.shows(null, "bravoword");
+  await p.settled();
+  const text = await p.viewer.text();
+  if (!complete(text)) throw new Error(`incomplete after the edit:\n${text}`);
+  if (n_cold() !== before) throw new Error(`the edit caused a full compile:\n${p.stderr}`);
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {

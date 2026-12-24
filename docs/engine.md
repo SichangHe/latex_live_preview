@@ -74,6 +74,14 @@ output isolation
     - names, offsets and read handles are taken at fork:
         the parent may later rename (`main.synctex(busy)`) or delete files
     - works because TeX's outputs are append-only
+    - the other files in the output dir (`main.bbl`, a `.toc`
+        not yet rewritten, closed chapter `.aux` files)
+        are read into memory at fork and written into the new dir
+        - without them every edit of a bibtex paper lost the references and
+            forced a full compile
+        - cost: they are read at each snapshot;
+            alternative was keeping every snapshot's dir, but
+            the parent rewrites those files
 - the driver wraps `os.execute`/`io.popen`/...
     to `cd` into the project first, so shell-escape tools run and
     write there as in a normal build

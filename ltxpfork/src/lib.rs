@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[allow(non_camel_case_types)]
 type lua_State = std::ffi::c_void;
@@ -38,6 +38,12 @@ struct Output {
 }
 
 static mut RECORDED: Vec<Output> = Vec::new();
+
+/// The other files in the working directory at the last recording fork (`main.bbl`, a `.toc` not
+/// yet rewritten, a closed chapter `.aux`, ...), by relative path: a resumed process reads them
+/// in its own output dir. Held in memory, which forks share, as the parent goes on to rewrite
+/// them and its dir gets deleted.
+static mut OTHERS: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
 unsafe fn push_str(l: *mut lua_State, s: &[u8]) {
     let c = CString::new(s).unwrap_or_default();
@@ -97,11 +103,38 @@ unsafe fn record_outputs() -> Vec<Output> {
     out
 }
 
+/// The files under the working directory that are not among `outputs`.
+fn record_others(outputs: &[Output]) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut others = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for e in std::fs::read_dir(Path::new(".").join(&folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let file = folder.join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(file);
+                continue;
+            }
+            let name = file.as_os_str().as_bytes();
+            if !outputs.iter().any(|o| o.name.to_bytes() == name)
+                && let Ok(bytes) = std::fs::read(&file)
+            {
+                others.push((file, bytes));
+            }
+        }
+    }
+    others
+}
+
 /// Drops the record, closing its read handles.
 unsafe fn clear_record() {
     for o in unsafe { std::mem::take(&mut *std::ptr::addr_of_mut!(RECORDED)) } {
         unsafe { libc::close(o.read_fd) };
     }
+    unsafe { *std::ptr::addr_of_mut!(OTHERS) = Vec::new() };
 }
 
 /// `fork(record)`: flushes stdio and forks. With `record`, the child gets a fresh record of the
@@ -114,6 +147,7 @@ unsafe extern "C" fn l_fork(l: *mut lua_State) -> c_int {
         if record {
             clear_record();
             RECORDED = record_outputs();
+            OTHERS = record_others(&*std::ptr::addr_of!(RECORDED));
         }
         let pid = libc::fork();
         if pid != 0 && record {
@@ -144,7 +178,8 @@ unsafe fn copy_prefix(src: c_int, dst: c_int, len: libc::off_t) -> bool {
 
 /// `detach(dir)`: makes `dir` the working directory, where TeX writes its outputs, and gives
 /// every recorded output its own copy there holding the bytes written before the fork, so
-/// processes never share output. Returns nil, or the path that failed.
+/// processes never share output; the other files of the old directory are written there as they
+/// were. Returns nil, or the path that failed.
 unsafe extern "C" fn l_detach(l: *mut lua_State) -> c_int {
     unsafe {
         let dir = arg_str(l, 1);
@@ -167,6 +202,13 @@ unsafe extern "C" fn l_detach(l: *mut lua_State) -> c_int {
             libc::dup2(dst, o.fd);
             libc::close(dst);
             libc::lseek(o.fd, o.len, libc::SEEK_SET);
+        }
+        for (file, bytes) in (*std::ptr::addr_of!(OTHERS)).iter() {
+            let _ = file.parent().map(std::fs::create_dir_all);
+            if std::fs::write(file, bytes).is_err() {
+                push_str(l, file.as_os_str().as_bytes());
+                return 1;
+            }
         }
         clear_record();
         lua_pushnil(l);
