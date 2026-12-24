@@ -122,6 +122,10 @@ fn tex_root(lualatex: &Path) -> Option<PathBuf> {
 }
 
 /// What the lock leaves open.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "only Linux has the lock")
+)]
 pub struct Access {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
