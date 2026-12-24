@@ -119,6 +119,7 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this
+        - one that runs for over 2 minutes is killed and counts as failed
         - a running one counts as compiling and no second one starts; if
             the user typed meanwhile, its result is stale and
             it runs again after the next compile

@@ -20,9 +20,9 @@ use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Like latexmk's default `$max_repeat`; reruns stop earlier once aux files are stable.
 const MAX_AUTO_RERUNS: u32 = 5;
@@ -35,6 +35,8 @@ const GC_INTERVAL: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_secs(1);
 /// How long after a run its tools' writes may still show: two polls of the watcher and some.
 const RUN_TAIL: Duration = Duration::from_millis(700);
+/// A bibtex/biber still running after this is taken to hang.
+const BIB_LIMIT: Duration = Duration::from_secs(120);
 /// Extensions of files whose change on disk recompiles.
 const WATCHED_EXTS: [&str; 20] = [
     "tex", "sty", "cls", "clo", "cfg", "def", "fd", "lua", "bib", "bst", "bbx", "cbx", "png",
@@ -73,6 +75,22 @@ pub enum Msg {
 
 pub fn log(m: &str) {
     eprintln!("[ltxp] {m}");
+}
+
+/// Waits for `child`, killing it if it takes longer than `limit`.
+fn wait_or_kill(mut child: Child, limit: Duration) {
+    let start = Instant::now();
+    while let Ok(None) = child.try_wait() {
+        if start.elapsed() > limit {
+            log(&format!(
+                "killing a bibtex/biber that runs for over {limit:?}"
+            ));
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn main() {
@@ -693,10 +711,14 @@ impl Server {
             } else {
                 cmd.arg("main").current_dir(&dir);
             }
-            let _ = cmd
-                .env("BIBINPUTS", &inputs)
+            cmd.env("BIBINPUTS", &inputs)
                 .env("BSTINPUTS", &inputs)
-                .output();
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(child) = cmd.spawn() {
+                wait_or_kill(child, BIB_LIMIT);
+            }
             let _ = tx.send(Msg::BibDone(generation, dir));
         });
     }
