@@ -428,6 +428,19 @@ CASES.detachFailure = async () => {
   if (fs.readFileSync(log, "latin1") !== before) throw new Error("the failed clone wrote into an earlier log");
 };
 
+/** A new file under a symlinked folder keeps following the editor once saved. */
+CASES.newFileThroughSymlink = async () => {
+  const p = new Preview({ "main.tex": tex("\\IfFileExists{link/new.tex}{\\input{link/new}}{nochapter}"), "real/.keep": "" });
+  fs.symlinkSync("real", p.path("link"));
+  p.open("main.tex");
+  await p.shows(null, "nochapter");
+  p.open("link/new.tex", "");
+  p.write("link/new.tex", "alphaword\n");
+  await p.shows(null, "alphaword");
+  p.change("link/new.tex", "bravoword\n");
+  await p.shows(null, "bravoword");
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {

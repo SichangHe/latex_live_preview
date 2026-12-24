@@ -1209,7 +1209,14 @@ fn uri2path(uri: &str) -> PathBuf {
     let p = PathBuf::from(std::ffi::OsString::from(
         String::from_utf8_lossy(&out).into_owned(),
     ));
-    std::fs::canonicalize(&p).unwrap_or(p)
+    std::fs::canonicalize(&p).unwrap_or_else(|_| {
+        // not saved yet: name it by its folder, so that it keeps this name once saved
+        let folder = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+        folder
+            .zip(p.file_name())
+            .map(|(d, name)| d.join(name))
+            .unwrap_or(p)
+    })
 }
 
 fn path2uri(p: &Path) -> String {
