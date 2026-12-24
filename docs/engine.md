@@ -80,7 +80,12 @@ output isolation
         are read into memory at fork and written into the new dir
         - without them every edit of a bibtex paper lost the references and
             forced a full compile
-        - cost: they are read at each snapshot;
+        - a file unchanged since the last fork is not read again, so
+            snapshots share its memory
+        - files from 4 MiB are written once to `store/` and hard-linked,
+            read-only; the driver unlinks one before TeX or Lua writes it
+        - cost: a program writing such a file in the output dir by
+            other means gets an error;
             alternative was keeping every snapshot's dir, but
             the parent rewrites those files
 - the driver wraps `os.execute`/`io.popen`/...

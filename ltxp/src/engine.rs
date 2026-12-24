@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -218,7 +218,10 @@ impl Engine {
         {
             let to = dir.join(&file);
             let _ = to.parent().map(fs::create_dir_all);
-            let _ = fs::copy(seed.join(file), to);
+            if fs::copy(seed.join(file), &to).is_ok() {
+                // a shared large file is read-only; this copy is this run's own
+                let _ = fs::set_permissions(to, fs::Permissions::from_mode(0o644));
+            }
         }
         let project = self.main_tex.parent().unwrap_or(Path::new("/"));
         // Inputs: aux files in the output dir first, then the project, then the usual paths.

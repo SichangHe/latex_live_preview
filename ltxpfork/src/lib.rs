@@ -1,10 +1,14 @@
 //! Lua 5.3 module for LuaTeX: fork-based snapshots of a running TeX process; see
 //! `docs/engine.md`. The few Lua C API functions used are resolved against LuaTeX's own Lua
 //! when the library is loaded.
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[allow(non_camel_case_types)]
 type lua_State = std::ffi::c_void;
@@ -40,10 +44,27 @@ struct Output {
 static mut RECORDED: Vec<Output> = Vec::new();
 
 /// The other files in the working directory at the last recording fork (`main.bbl`, a `.toc` not
-/// yet rewritten, a closed chapter `.aux`, ...), by relative path: a resumed process reads them
-/// in its own output dir. Held in memory, which forks share, as the parent goes on to rewrite
-/// them and its dir gets deleted.
-static mut OTHERS: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+/// yet rewritten, a closed chapter `.aux`, ...): a resumed process reads them in its own output
+/// dir. Held in memory, which forks share, as the parent goes on to rewrite them and its dir
+/// gets deleted; a file that did not change since the last fork is not read again.
+static mut OTHERS: Vec<Other> = Vec::new();
+
+struct Other {
+    /// relative path
+    file: PathBuf,
+    /// modification time (s, ns) and size when read
+    stamp: (i64, i64, u64),
+    bytes: Rc<[u8]>,
+    /// of a large file, which is shared rather than copied: its hash
+    hash: Option<u64>,
+}
+
+/// Files from this size on are written once to the store and hard-linked into output dirs.
+const SHARE_BYTES: usize = 4 << 20;
+
+fn stamp(meta: &std::fs::Metadata) -> (i64, i64, u64) {
+    (meta.mtime(), meta.mtime_nsec(), meta.len())
+}
 
 unsafe fn push_str(l: *mut lua_State, s: &[u8]) {
     let c = CString::new(s).unwrap_or_default();
@@ -103,8 +124,10 @@ unsafe fn record_outputs() -> Vec<Output> {
     out
 }
 
-/// The files under the working directory that are not among `outputs`.
-fn record_others(outputs: &[Output]) -> Vec<(PathBuf, Vec<u8>)> {
+/// The files under the working directory that are not among `outputs`, taking unchanged ones
+/// from `previous`.
+fn record_others(outputs: &[Output], previous: Vec<Other>) -> Vec<Other> {
+    let mut known: HashMap<_, _> = previous.into_iter().map(|o| (o.file.clone(), o)).collect();
     let mut others = Vec::new();
     let mut folders = vec![PathBuf::new()];
     while let Some(folder) = folders.pop() {
@@ -119,14 +142,54 @@ fn record_others(outputs: &[Output]) -> Vec<(PathBuf, Vec<u8>)> {
                 continue;
             }
             let name = file.as_os_str().as_bytes();
-            if !outputs.iter().any(|o| o.name.to_bytes() == name)
-                && let Ok(bytes) = std::fs::read(&file)
-            {
-                others.push((file, bytes));
+            if outputs.iter().any(|o| o.name.to_bytes() == name) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&file) else {
+                continue;
+            };
+            if let Some(same) = known.remove(&file).filter(|o| o.stamp == stamp(&meta)) {
+                others.push(same);
+            } else if let Ok(bytes) = std::fs::read(&file) {
+                // bibtex rewrites `.bbl` in place
+                let share = bytes.len() >= SHARE_BYTES && file.extension() != Some("bbl".as_ref());
+                let hash = share.then(|| {
+                    let mut h = DefaultHasher::new();
+                    bytes.hash(&mut h);
+                    h.finish()
+                });
+                others.push(Other {
+                    file,
+                    stamp: stamp(&meta),
+                    bytes: bytes.into(),
+                    hash,
+                });
             }
         }
     }
     others
+}
+
+/// Puts `other` into the working directory, `g*` in the run dir. A large file is a read-only hard
+/// link to its copy in `store` beside it; the driver unlinks it before TeX writes it anew.
+fn place(other: &mut Other) -> std::io::Result<()> {
+    let _ = other.file.parent().map(std::fs::create_dir_all);
+    let Some(hash) = other.hash else {
+        return std::fs::write(&other.file, &other.bytes);
+    };
+    let store = std::env::current_dir()?.with_file_name("store");
+    let kept = store.join(format!("{hash:016x}"));
+    if std::fs::hard_link(&kept, &other.file).is_err() {
+        std::fs::create_dir_all(&store)?;
+        let new = store.join(format!("{hash:016x}.{}", std::process::id()));
+        std::fs::write(&new, &other.bytes)?;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o444))?;
+        std::fs::rename(&new, &kept)?;
+        std::fs::hard_link(&kept, &other.file)?;
+    }
+    // so that the next fork knows it without reading it
+    other.stamp = stamp(&std::fs::metadata(&other.file)?);
+    Ok(())
 }
 
 /// Drops the record, closing its read handles.
@@ -134,7 +197,6 @@ unsafe fn clear_record() {
     for o in unsafe { std::mem::take(&mut *std::ptr::addr_of_mut!(RECORDED)) } {
         unsafe { libc::close(o.read_fd) };
     }
-    unsafe { *std::ptr::addr_of_mut!(OTHERS) = Vec::new() };
 }
 
 /// `fork(record)`: flushes stdio and forks. With `record`, the child gets a fresh record of the
@@ -147,7 +209,8 @@ unsafe extern "C" fn l_fork(l: *mut lua_State) -> c_int {
         if record {
             clear_record();
             RECORDED = record_outputs();
-            OTHERS = record_others(&*std::ptr::addr_of!(RECORDED));
+            let previous = std::mem::take(&mut *std::ptr::addr_of_mut!(OTHERS));
+            OTHERS = record_others(&*std::ptr::addr_of!(RECORDED), previous);
         }
         let pid = libc::fork();
         if pid != 0 && record {
@@ -203,10 +266,9 @@ unsafe extern "C" fn l_detach(l: *mut lua_State) -> c_int {
             libc::close(dst);
             libc::lseek(o.fd, o.len, libc::SEEK_SET);
         }
-        for (file, bytes) in (*std::ptr::addr_of!(OTHERS)).iter() {
-            let _ = file.parent().map(std::fs::create_dir_all);
-            if std::fs::write(file, bytes).is_err() {
-                push_str(l, file.as_os_str().as_bytes());
+        for other in (*std::ptr::addr_of_mut!(OTHERS)).iter_mut() {
+            if place(other).is_err() {
+                push_str(l, other.file.as_os_str().as_bytes());
                 return 1;
             }
         }

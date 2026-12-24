@@ -28,6 +28,33 @@ for _, f in ipairs({ "execute", "spawn", "exec" }) do
     end
   end
 end
+--- A large file of the run that a resumed process finds is a read-only link shared with other
+--- processes (see `ltxpfork`): before writing it, gives this one its own.
+local function unshare(name, keep)
+  if name:sub(1, 1) == "/" then return end
+  local a = lfs.attributes(name)
+  if not a or a.nlink < 2 or a.permissions ~= "r--r--r--" then return end
+  local old
+  if keep then
+    local f = io.open(name, "rb")
+    old = f:read("a")
+    f:close()
+  end
+  os.remove(name)
+  if old then
+    local f = io.open(name, "wb")
+    f:write(old)
+    f:close()
+  end
+end
+local orig_open = io.open
+io.open = function(name, mode, ...)
+  if type(name) == "string" and type(mode) == "string" and mode:find("[wa+]") then
+    unshare(name, not mode:find("w"))
+  end
+  return orig_open(name, mode, ...)
+end
+
 local orig_popen = io.popen
 io.popen = function(cmd, ...)
   return orig_popen(type(cmd) == "string" and cd_project .. cmd or cmd, ...)
@@ -80,6 +107,7 @@ end, "ltxp.find_image_file")
 
 --- `\openout chapters/x.aux`, as `\include` does, needs the folder in this process's output dir.
 luatexbase.add_to_callback("find_write_file", function(_, name)
+  unshare(name)
   if name:sub(1, 1) ~= "/" then
     local dir = ""
     for part in name:gmatch("([^/]*)/") do

@@ -402,6 +402,198 @@ CASES.nvimSharedFolder = () => inNeovim(
   },
 );
 
+/** A large file in TeX's output folder is shared by the processes, not copied for each. */
+CASES.largeOutputFile = async () => {
+  const MIB = 1 << 20;
+  const SIZE = 32 * MIB;
+  const write = `\\directlua{local f = assert(io.open("big.dat", "w")) f:write(string.rep("x", ${SIZE})) f:close()}`;
+  const readBack = `\\directlua{tex.sprint("size" .. lfs.attributes("big.dat", "size"))}`;
+  const paragraphs = Array.from({ length: 12 }, (_, i) => `\\directlua{local t = os.clock() while os.clock() - t < 0.07 do end}paragraph ${i}.`);
+  const p = new Preview({ "main.tex": tex(`alphaword\n\n${write}\n\n${paragraphs.join("\n\n")}\n\n${readBack}`) });
+  p.open("main.tex");
+  await p.shows(null, `size${SIZE}`);
+  await p.settled();
+  // below the write, then above it, so that a resumed process writes the file again
+  let last = 2 + 4 + 2 * (paragraphs.length - 1);
+  p.editLine("main.tex", last, paragraphs.at(-1), "changedword.");
+  await p.shows(null, (t) => t.includes("changedword") && t.includes(`size${SIZE}`));
+  await p.settled();
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await p.shows(null, (t) => t.includes("bravoword") && t.includes(`size${SIZE}`));
+  await p.settled();
+  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+  const run = fs.realpathSync(path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`))));
+  const inodes = new Map();
+  for (const entry of fs.readdirSync(run, { recursive: true })) {
+    const stat = fs.lstatSync(path.join(run, entry), { throwIfNoEntry: false });
+    if (stat?.isFile()) inodes.set(stat.ino, stat.size);
+  }
+  const disk = [...inodes.values()].reduce((a, b) => a + b, 0);
+  // the shared copy, and one for each run that wrote the file itself
+  if (disk > 4 * SIZE) throw new Error(`the run dir holds ${disk / MIB} MiB`);
+  if (!fs.existsSync("/proc/self/smaps_rollup")) return;
+  let memory = 0;
+  let n_processes = 0;
+  for (const pid of fs.readdirSync("/proc").filter((d) => /^\d+$/.test(d))) {
+    try {
+      if (!fs.readFileSync(`/proc/${pid}/environ`, "utf8").includes(`LTXP_RUN=${run}\0`)) continue;
+      memory += Number(/^Pss:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8"))?.[1] ?? 0) * 1024;
+      n_processes++;
+    } catch {}
+  }
+  if (n_processes < 8 || memory > 12 * SIZE) throw new Error(`${n_processes} processes take ${memory / MIB} MiB`);
+};
+
+/** `\\include`d chapters in sub-folders compile, with their references and citations. */
+CASES.includeSubfolder = async () => {
+  const main = tex("See section~\\ref{sec:two}.\n\\include{chapters/one}\n\\include{chapters/deep/two}\n\\bibliographystyle{plain}\n\\bibliography{refs}");
+  const p = new Preview({
+    "main.tex": main,
+    "chapters/one.tex": "\\section{One}\nalphaword \\cite{knuth}.\n",
+    // slow enough for a snapshot between the paragraphs, with the chapter's `.aux` open
+    "chapters/deep/two.tex": "\\section{Two}\\label{sec:two}\n\\directlua{local t = os.clock() while os.clock() - t < 0.1 do end}echoword\n\ncharlieword\n",
+    "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n",
+  });
+  p.open("main.tex");
+  const complete = (word) => (t) => t.includes(word) && t.includes("See section 2.") && t.includes("[1]") && t.includes("Citedtitle");
+  await p.shows("the chapters, reference and citation", complete("charlieword"));
+  p.open("chapters/deep/two.tex");
+  await p.settled();
+  p.editLine("chapters/deep/two.tex", 3, "charlieword", "deltaword");
+  await p.shows("the edit, reference and citation", complete("deltaword"));
+};
+
+/** An incremental compile keeps the bibliography and table of contents, without a full one. */
+CASES.incrementalKeepsAux = async () => {
+  const body = "Abstract alphaword \\cite{knuth}.\n\n\\tableofcontents\n\\section{Headingword}\nText.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
+  const p = new Preview({ "main.tex": tex(body), "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n" });
+  p.open("main.tex");
+  const complete = (t) => t.includes("Citedtitle") && t.includes("Contents") && t.split("Headingword").length === 3;
+  await p.shows("the bibliography and contents", complete);
+  await p.settled();
+  const n_cold = () => p.stderr.match(/cold start/g).length;
+  const before = n_cold();
+  p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
+  await p.shows(null, "bravoword");
+  await p.settled();
+  const text = await p.viewer.text();
+  if (!complete(text)) throw new Error(`incomplete after the edit:\n${text}`);
+  if (n_cold() !== before) throw new Error(`the edit caused a full compile:\n${p.stderr}`);
+};
+
+/** A click after a final accented letter still moves the editor. */
+CASES.clickAfterAccent = async () => {
+  const line = "Several plain words, then the last ones end in café";
+  const p = new Preview({ "main.tex": tex(line) });
+  p.open("main.tex");
+  await p.shows(null, "café");
+  await p.settled();
+  const click = { url: p.viewer.done.url, page: 1, x: 200, y: 130, before: "wordsthenthelastonesendincafe", after: "" };
+  await new Promise((r) => http.request(new URL("/click", p.viewer.url), { method: "POST" }, (res) => res.resume().on("end", r)).end(JSON.stringify(click)));
+  const jump = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection));
+  const { line: l, character } = jump.params.selection.start;
+  if (l !== 2 || character !== line.length) throw new Error(`jumped to ${l}:${character}`);
+};
+
+/** A clone that cannot get its own output files does not write into its snapshot's. */
+CASES.detachFailure = async () => {
+  const p = new Preview({ "main.tex": tex("alphaword") });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  await p.settled();
+  const [, generation] = /out\/g(\d+)\//.exec(p.viewer.done.url);
+  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
+  // a folder where the next clone wants its log file, standing in for a full disk
+  fs.mkdirSync(path.join(run, `g${Number(generation) + 1}`, "main.log"), { recursive: true });
+  const log = path.join(run, `g${generation}`, "main.log");
+  const before = fs.readFileSync(log, "latin1");
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await p.shows(null, "bravoword");
+  if (fs.readFileSync(log, "latin1") !== before) throw new Error("the failed clone wrote into an earlier log");
+};
+
+/** A new file under a symlinked folder keeps following the editor once saved. */
+CASES.newFileThroughSymlink = async () => {
+  const p = new Preview({ "main.tex": tex("mainword"), "real/.keep": "" });
+  fs.symlinkSync("real", p.path("link"));
+  p.open("main.tex");
+  await p.shows(null, "mainword");
+  await p.settled();
+  p.open("link/new.tex", "");
+  p.change("link/new.tex", "alphaword\n");
+  p.write("link/new.tex", "alphaword\n");
+  p.editLine("main.tex", 2, "mainword", "mainword \\input{link/new}");
+  await p.shows(null, "alphaword");
+  p.change("link/new.tex", "bravoword\n");
+  await p.shows(null, "bravoword");
+};
+
+/** Inputs deeper than the folders the watcher scans are still followed. */
+CASES.deepInput = async () => {
+  const chapter = "a/b/c/d/e/f/chap.tex";
+  const p = new Preview({ "main.tex": tex(`\\input{${chapter}}`), [chapter]: "alphaword\n" }, { disk: "main.tex" });
+  await p.shows(null, "alphaword");
+  await p.settled();
+  p.write(chapter, "bravoword\n");
+  await p.shows(null, "bravoword");
+};
+
+/** Deleting an input shows in the preview. */
+CASES.deletedInput = async () => {
+  const p = new Preview({ "main.tex": tex("\\IfFileExists{chap.tex}{\\input{chap}}{gonemarker}"), "chap.tex": "alphaword\n" }, { disk: "main.tex" });
+  await p.shows(null, "alphaword");
+  await p.settled();
+  fs.rmSync(p.path("chap.tex"));
+  await p.shows(null, "gonemarker");
+};
+
+/** A taken viewer port is reported in the editor. */
+CASES.portInUse = async () => {
+  const taken = net.createServer().listen(0, "127.0.0.1");
+  await new Promise((r) => taken.once("listening", r));
+  try {
+    const p = new Preview({ "main.tex": tex("alphaword") }, { env: { LTXP_PORT: String(taken.address().port) } });
+    p.open("main.tex");
+    await until("a message about the port", () => p.messages.find((m) => m.method === "window/showMessage" && m.params.message.includes("port")));
+  } finally {
+    taken.close();
+  }
+};
+
+const bibEntry = (title) => `@book{knuth, author={Donald Knuth}, title={${title}}, year={1984}, publisher={AW}}\n`;
+const cited = "Abstract alphaword \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
+
+/** A file written during the compile that bibtex follows does not cost the citations. */
+CASES.changeBeforeBibtex = async () => {
+  const p = new Preview({ "main.tex": tex(`\\directlua{${mark("started")}}\n${busyFor(2)}\n${cited}`), "refs.bib": bibEntry("Citedtitle") });
+  p.open("main.tex");
+  await until("TeX to start", () => fs.existsSync(p.path(".started")));
+  p.write("other.png", "not read by TeX");
+  await p.shows("the citation", (t) => t.includes("Citedtitle") && t.includes("[1]"));
+};
+
+/** A `.bib` change still arrives when the user types while bibtex runs on it. */
+CASES.editDuringBibtex = async () => {
+  const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, "bibtex")).find((f) => fs.existsSync(f));
+  // the real bibtex, slowed so that the edit surely happens while it runs
+  const slow = new Folder({});
+  fs.writeFileSync(slow.path("bibtex"), `#!/bin/sh\ntouch '${slow.path("started")}'\nsleep 3\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  try {
+    const p = new Preview({ "main.tex": tex(cited), "refs.bib": bibEntry("Oldtitle") }, { env: { PATH: `${slow.dir}${path.delimiter}${process.env.PATH}` } });
+    p.open("main.tex");
+    await p.shows(null, "Oldtitle");
+    await p.settled(Math.max(6000, SETTLE_MS));
+    fs.rmSync(slow.path("started"));
+    p.write("refs.bib", bibEntry("Newtitle"));
+    await until("bibtex to start", () => fs.existsSync(slow.path("started")));
+    p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
+    await p.shows("the new title and text", (t) => t.includes("Newtitle") && t.includes("bravoword"));
+  } finally {
+    slow.stop();
+  }
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {
