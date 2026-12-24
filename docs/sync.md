@@ -49,6 +49,10 @@ confidence (since v0.0.9)
     the wrong page) only order the search: their pages ±1 first, then
     all pages; pdf.js text per page is cached
     - no confident match: highlight SyncTeX's first box instead of guessing
+- cursor right after a text (a space or line end follows):
+    only the letters before it are matched, and the mark goes after the last of
+    them and its punctuation; otherwise the end of
+    a paragraph would be marked at the start of the next
 - source letters skip arguments that are not printed:
     `\cite`/`\ref`-like keys, `\label`, `\begin`/`\end`, paths
 - a marker is placed again after its page redraws (edits trigger redraws)
