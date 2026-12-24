@@ -136,9 +136,14 @@ impl Engine {
     /// The processes compiling now that no longer exist.
     pub fn gone(&self) -> Vec<i32> {
         // SAFETY: signal 0 only asks whether the process exists
-        let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
+        let gone = |pid| {
+            let failed = unsafe { libc::kill(pid, 0) } != 0;
+            failed
+                // not merely forbidden to signal it, as in a sandbox
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
         let running = self.sched.running().iter();
-        running.copied().filter(|&pid| !exists(pid)).collect()
+        running.copied().filter(|&pid| gone(pid)).collect()
     }
 
     /// See `Scheduler::on_dead`.
