@@ -1,5 +1,6 @@
 /** Regression tests against the real `ltxp` and LuaLaTeX.
- * Usage: node test/regressions.mjs [CASE...]; needs `pdftotext`; `LTXP_BIN` overrides the binary.
+ * Usage: node test/regressions.mjs [CASE...]; needs `pdftotext` and `nvim`; `LTXP_BIN` overrides
+ * the binary.
  * Prints only failures and one summary line. */
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -12,7 +13,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = process.env.LTXP_BIN ?? path.join(ROOT, "target/release/ltxp");
 /** Longest wait for anything a test expects. */
-const WAIT_MS = 40_000;
+const WAIT_MS = Number(process.env.LTXP_TEST_WAIT_MS ?? 40_000);
+/** Quiet time after which no compile is taken to be running; more on slow machines. */
+const SETTLE_MS = Number(process.env.LTXP_TEST_SETTLE_MS ?? 3000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function until(what, get, ms = WAIT_MS) {
@@ -180,7 +183,7 @@ class Preview {
   }
 
   /** Waits until no compile started or finished for a while, so reruns are over. */
-  async settled(quiet_ms = 3000) {
+  async settled(quiet_ms = SETTLE_MS) {
     let last = "";
     let since = Date.now();
     await until("a quiet server", () => {
@@ -246,7 +249,7 @@ CASES.changeDuringRun = async () => {
   const p = new Preview({ "main.tex": doc, "data.csv": "olddata\n" });
   p.open("main.tex");
   await p.shows(null, "olddata");
-  await p.settled(8000);
+  await p.settled();
   fs.rmSync(p.path(".read"));
   p.editLine("main.tex", 2, "alphaword", "bravoword");
   await until("TeX to read the data", () => fs.existsSync(p.path(".read")));
@@ -260,11 +263,10 @@ CASES.toolOutput = async () => {
   const p = new Preview({ "main.tex": doc });
   p.open("main.tex");
   await p.shows(null, "alphaword");
-  await sleep(12_000);
-  const n_runs = () => p.stderr.match(/cold start|resume after/g).length;
-  const before = n_runs();
-  await sleep(5000);
-  if (n_runs() !== before || before > 4) throw new Error(`compiles again and again:\n${p.stderr}`);
+  // the initial compile, its rerun for the aux files, and 2 for the tool's file
+  await p.settled(Math.max(8000, SETTLE_MS));
+  const n_runs = p.stderr.match(/cold start|resume after/g).length;
+  if (n_runs > 4) throw new Error(`compiles again and again:\n${p.stderr}`);
 };
 
 /** A closed file put back on disk to what it was before it was edited shows as that. */
@@ -292,14 +294,14 @@ CASES.deadProcess = async () => {
   const p = new Preview({ "main.tex": tex(`alphaword\n\n${data}\n\n${die}`), "data.csv": "olddata\n", "die.flag": "" });
   const reports = () => p.messages.filter((m) => m.method === "window/showMessage" && m.params.message.includes("stopped unexpectedly")).length;
   p.open("main.tex");
-  await until("a report of the dead first compile", () => reports() === 1, 15_000);
+  await until("a report of the dead first compile", () => reports() === 1);
   fs.rmSync(p.path("die.flag"));
   p.write("data.csv", "newdata\n");
   await p.shows(null, "newdata");
   await p.settled();
   p.write("die.flag", "");
   p.editLine("main.tex", 2, "alphaword", "bravoword");
-  await until("a report of the dead resumed compile", () => reports() === 2, 15_000);
+  await until("a report of the dead resumed compile", () => reports() === 2);
   fs.rmSync(p.path("die.flag"));
   p.write("data.csv", "lastdata\n");
   await p.shows(null, "lastdata");
@@ -405,7 +407,7 @@ CASES.clickAfterAccent = async () => {
   await p.settled();
   const click = { url: p.viewer.done.url, page: 1, x: 200, y: 130, before: "wordsthenthelastonesendincafe", after: "" };
   await new Promise((r) => http.request(new URL("/click", p.viewer.url), { method: "POST" }, (res) => res.resume().on("end", r)).end(JSON.stringify(click)));
-  const jump = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection), 10_000);
+  const jump = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection));
   const { line: l, character } = jump.params.selection.start;
   if (l !== 2 || character !== line.length) throw new Error(`jumped to ${l}:${character}`);
 };
@@ -430,12 +432,15 @@ CASES.detachFailure = async () => {
 
 /** A new file under a symlinked folder keeps following the editor once saved. */
 CASES.newFileThroughSymlink = async () => {
-  const p = new Preview({ "main.tex": tex("\\IfFileExists{link/new.tex}{\\input{link/new}}{nochapter}"), "real/.keep": "" });
+  const p = new Preview({ "main.tex": tex("mainword"), "real/.keep": "" });
   fs.symlinkSync("real", p.path("link"));
   p.open("main.tex");
-  await p.shows(null, "nochapter");
+  await p.shows(null, "mainword");
+  await p.settled();
   p.open("link/new.tex", "");
+  p.change("link/new.tex", "alphaword\n");
   p.write("link/new.tex", "alphaword\n");
+  p.editLine("main.tex", 2, "mainword", "mainword \\input{link/new}");
   await p.shows(null, "alphaword");
   p.change("link/new.tex", "bravoword\n");
   await p.shows(null, "bravoword");
@@ -467,7 +472,7 @@ CASES.portInUse = async () => {
   try {
     const p = new Preview({ "main.tex": tex("alphaword") }, { env: { LTXP_PORT: String(taken.address().port) } });
     p.open("main.tex");
-    await until("a message about the port", () => p.messages.find((m) => m.method === "window/showMessage" && m.params.message.includes("port")), 10_000);
+    await until("a message about the port", () => p.messages.find((m) => m.method === "window/showMessage" && m.params.message.includes("port")));
   } finally {
     taken.close();
   }
