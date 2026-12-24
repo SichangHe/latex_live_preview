@@ -46,7 +46,8 @@ const USAGE: &str = "ltxp: instant LaTeX preview in the browser
 
 usage:
   ltxp            run as a language server on stdin/stdout (for editors)
-  ltxp FILE.tex   preview FILE.tex without an editor, recompiling on file changes
+  ltxp FILE.tex   preview the paper FILE.tex belongs to without an editor, recompiling on
+                  file changes
   ltxp uninstall [--yes]   remove everything the installer set up (asks first)
   ltxp --version
 
@@ -107,7 +108,7 @@ fn main() {
         _ => {}
     }
     let Some(native) = find_native() else {
-        return log(&format!(
+        fail(&format!(
             "cannot find {NATIVE} next to the ltxp binary; set LTXP_NATIVE"
         ));
     };
@@ -144,10 +145,11 @@ fn main() {
         reveal_seq: 0,
     };
     if let Some(f) = arg {
-        let Ok(main) = std::fs::canonicalize(&f) else {
-            return log(&format!("no such file: {f}"));
-        };
-        srv.start_project(main);
+        srv.start_project(main_of_arg(&f).unwrap_or_else(|e| fail(&e)));
+        if srv.project.is_none() {
+            // `start_project` said why.
+            std::process::exit(1);
+        }
     }
     for msg in rx {
         // A bug must not orphan the TeX processes: log it and keep serving.
@@ -156,6 +158,35 @@ fn main() {
             log("internal error while handling a message; continuing");
         }
     }
+}
+
+/// Logs `why` and exits with an error status.
+fn fail(why: &str) -> ! {
+    log(why);
+    std::process::exit(1);
+}
+
+/// The main file to preview for `ltxp FILE`: found from `file` as from a file open in an editor,
+/// else `file` itself.
+fn main_of_arg(file: &str) -> Result<PathBuf, String> {
+    let given = std::fs::canonicalize(file)
+        .ok()
+        .filter(|p| p.is_file())
+        .ok_or_else(|| format!("no such file: {file}"))?;
+    let bytes = std::fs::read(&given).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let Some(main) = find_main(&given, &String::from_utf8_lossy(&bytes)) else {
+        return Ok(given);
+    };
+    if !main.is_file() {
+        return Err(format!(
+            "no such file: {}, the main file that {file} names",
+            main.display()
+        ));
+    }
+    if main != given {
+        log(&format!("{file} is part of {}", main.display()));
+    }
+    Ok(main)
 }
 
 /// File name of the LuaTeX module built by `ltxpfork`.
@@ -1130,7 +1161,8 @@ fn read_text(docs: &HashMap<PathBuf, String>, file: &Path) -> Option<String> {
         .or_else(|| std::fs::read_to_string(file).ok())
 }
 
-/// `% !TEX root = x` magic comment, else the file itself if it has `\documentclass`.
+/// `% !TEX root = x` magic comment, else the file itself if it has `\documentclass` or
+/// `\begin{document}` (the class may come from a file it reads), else a file that includes it.
 fn find_main(file: &Path, text: &str) -> Option<PathBuf> {
     for line in text.lines() {
         let Some(c) = line.trim_start().strip_prefix('%') else {
@@ -1151,7 +1183,10 @@ fn find_main(file: &Path, text: &str) -> Option<PathBuf> {
         let p = file.parent()?.join(root.trim());
         return Some(std::fs::canonicalize(&p).unwrap_or(p));
     }
-    if has_documentclass(text) || inputs_documentclass(file, text) {
+    if has_documentclass(text)
+        || has_command(text, "\\begin{document}")
+        || inputs_documentclass(file, text)
+    {
         return Some(file.to_path_buf());
     }
     find_includer(file)
@@ -1184,12 +1219,13 @@ fn inputs_documentclass(file: &Path, text: &str) -> bool {
 }
 
 fn has_documentclass(text: &str) -> bool {
-    text.lines().any(|l| {
-        l.split('%')
-            .next()
-            .unwrap_or("")
-            .contains("\\documentclass")
-    })
+    has_command(text, "\\documentclass")
+}
+
+/// Whether `text` has `command` outside comments.
+fn has_command(text: &str, command: &str) -> bool {
+    text.lines()
+        .any(|l| l.split('%').next().unwrap_or("").contains(command))
 }
 
 /// The main file of a sub-file opened alone: a `.tex` file with `\documentclass` that refers to

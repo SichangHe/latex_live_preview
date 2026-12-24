@@ -33,7 +33,7 @@ Nothing starts when you open a file. In a `.tex` file, start the preview explici
 - Emacs (29+, built-in Eglot): `M-x ltxp-preview`, `M-x ltxp-stop`, `M-x ltxp-log`, `M-x ltxp-toggle-sync`. The installer adds a loader to your init file; by hand, `(load "/path/to/ltxp.el")` then `(ltxp-setup)`.
 - VS Code / VSCodium: the commands "ltxp: Open preview", "ltxp: Stop preview", "ltxp: Open LaTeX log" and "ltxp: Toggle preview following the cursor". Settings are `ltxp.path` and `ltxp.cursorDelayMs`.
 - Other editors: run `ltxp` as a language server for LaTeX. Forward search is the command `ltxp.forwardSearch` with arguments `[uri, position]`, or the notification `ltxp/cursor`.
-- No editor: `ltxp main.tex` previews the file and recompiles whenever files change on disk, like `latexmk -pvc`. Clicks print `file:line:column`.
+- No editor: `ltxp main.tex` (or any `.tex` file of the paper) previews the paper and recompiles whenever files change on disk, like `latexmk -pvc`. Clicks print `file:line:column`.
 
 Changes on disk are picked up in every mode, including `\input` files, images, `.bib` files and packages in the project folder. In the editor, open files update on every keystroke, without saving.
 
