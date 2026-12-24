@@ -37,6 +37,10 @@ async function openPreview() {
   if (!editor || !TEX.includes(editor.document.languageId)) {
     return vscode.window.showErrorMessage("ltxp: open a TeX file first");
   }
+  // The server never sees such a file: it would wait for it, or show the paper of another one.
+  if (editor.document.uri.scheme !== "file") {
+    return vscode.window.showErrorMessage("ltxp: save this file to disk first");
+  }
   if (!client?.isRunning()) {
     const command = findLtxp();
     if (!fs.existsSync(command)) {
@@ -46,9 +50,7 @@ async function openPreview() {
       documentSelector: TEX.map((language) => ({ scheme: "file", language })),
       initializationOptions: {
         openBrowser: false,
-        // Other open files may belong to other papers. The server never sees an unsaved
-        // (untitled:) file, and would wait for it forever.
-        preview: editor.document.uri.scheme === "file" ? editor.document.uri.toString() : undefined,
+        preview: editor.document.uri.toString(), // other open files may belong to other papers
       },
     });
     try {
