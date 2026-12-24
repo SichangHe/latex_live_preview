@@ -43,6 +43,8 @@
     build first with `cargo build --release`
     - `e2e.mjs`: Neovim + `ltxp` + Chromium; typing latency, click and
         cursor accuracy
+    - `regressions.mjs [CASE...]`: one case per fixed bug, on
+        the real server and LuaLaTeX (needs `pdftotext`, `nvim`)
     - `equivalence.mjs DIR MAIN [EDIT]`: preview equals
         `latexmk -lualatex -f`, initially and after edits/errors
         - `LTXP_TEST_DISK=1`: no editor; edits on disk, plus a `.bib` change

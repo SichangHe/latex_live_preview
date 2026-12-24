@@ -1,0 +1,619 @@
+/** Regression tests against the real `ltxp` and LuaLaTeX.
+ * Usage: node test/regressions.mjs [CASE...]; needs `pdftotext` and `nvim`; `LTXP_BIN` overrides
+ * the binary.
+ * Prints only failures and one summary line. */
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BIN = process.env.LTXP_BIN ?? path.join(ROOT, "target/release/ltxp");
+/** Longest wait for anything a test expects. */
+const WAIT_MS = Number(process.env.LTXP_TEST_WAIT_MS ?? 40_000);
+/** Quiet time after which no compile is taken to be running; more on slow machines. */
+const SETTLE_MS = Number(process.env.LTXP_TEST_SETTLE_MS ?? 3000);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function until(what, get, ms = WAIT_MS) {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await get();
+    if (v) return v;
+    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+    await sleep(100);
+  }
+}
+
+const tex = (body, preamble = "") => `\\documentclass{article}\n${preamble}\\begin{document}\n${body}\n\\end{document}\n`;
+
+/** A temporary git repository with `files`. */
+class Folder {
+  constructor(files) {
+    this.dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-reg-")));
+    fs.mkdirSync(path.join(this.dir, ".git"));
+    for (const [rel, content] of Object.entries(files)) this.write(rel, content);
+  }
+
+  path(rel) {
+    return path.join(this.dir, rel);
+  }
+
+  write(rel, content) {
+    fs.mkdirSync(path.dirname(this.path(rel)), { recursive: true });
+    fs.writeFileSync(this.path(rel), content);
+  }
+
+  stop() {
+    fs.rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+/** A browser tab, more or less. */
+class Viewer {
+  /** Follows the preview at `url`, saving PDFs to `scratch`. */
+  constructor(url, scratch) {
+    this.url = url;
+    this.scratch = scratch;
+    this.done = null;
+    let buf = "";
+    this.sse = http.get(new URL("/events", url), (res) => {
+      res.on("data", (c) => {
+        buf += c;
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const line of lines.filter((l) => l.startsWith("data: "))) {
+          const msg = JSON.parse(line.slice(6));
+          if (msg.type === "pdf" && msg.kind === "done") this.done = msg;
+          if (msg.type === "errors") this.errors = msg;
+        }
+      });
+    });
+    this.sse.on("error", () => {});
+  }
+
+  /** Text of the latest complete PDF, or null. */
+  async text() {
+    if (!this.done) return null;
+    const data = await new Promise((resolve, reject) => http.get(new URL(this.done.url, this.url), (res) => {
+      const parts = [];
+      res.on("data", (d) => parts.push(d)).on("end", () => resolve(res.statusCode === 200 ? Buffer.concat(parts) : null));
+    }).on("error", reject));
+    if (!data) return null;
+    const pdf = this.scratch;
+    fs.writeFileSync(pdf, data);
+    try {
+      return execFileSync("pdftotext", [pdf, "-"], { stdio: ["ignore", "pipe", "ignore"] }).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  /** Waits for a complete PDF whose text satisfies `ok`. */
+  shows(what, ok, ms) {
+    const want = typeof ok === "string" ? (t) => t.includes(ok) : ok;
+    return until(`a PDF with ${what ?? ok}`, async () => {
+      const t = await this.text();
+      return t !== null && want(t) && t;
+    }, ms);
+  }
+}
+
+/** A project folder with `files`, and an `ltxp` language server on it (or `ltxp MAIN` if `disk`). */
+class Preview {
+  static all = [];
+
+  constructor(files, { disk, env = {} } = {}) {
+    Preview.all.push(this);
+    this.folder = new Folder(files);
+    this.dir = this.folder.dir;
+    this.docs = new Map();
+    this.messages = [];
+    this.stderr = "";
+    this.id = 0;
+    this.server = spawn(BIN, disk ? [this.path(disk)] : [], { env: { ...process.env, ...env } });
+    this.server.stderr.on("data", (c) => {
+      this.stderr += c;
+      const url = /viewer at (\S+)/.exec(this.stderr)?.[1];
+      if (url && !this.viewer) this.viewer = new Viewer(url, this.path(".preview.pdf"));
+    });
+    let buf = Buffer.alloc(0);
+    this.server.stdout.on("data", (c) => {
+      if (disk) return;
+      buf = Buffer.concat([buf, c]);
+      for (;;) {
+        const sep = buf.indexOf("\r\n\r\n");
+        if (sep < 0) return;
+        const len = Number(/Content-Length: (\d+)/.exec(buf.subarray(0, sep))[1]);
+        if (buf.length < sep + 4 + len) return;
+        const msg = JSON.parse(buf.subarray(sep + 4, sep + 4 + len));
+        buf = buf.subarray(sep + 4 + len);
+        this.messages.push(msg);
+        if (msg.id !== undefined && msg.method) this.send({ id: msg.id, result: { success: true } });
+      }
+    });
+    if (!disk) {
+      this.send({ id: ++this.id, method: "initialize", params: { capabilities: {}, initializationOptions: { openBrowser: false } } });
+      this.send({ method: "initialized", params: {} });
+    }
+  }
+
+  path(rel) {
+    return this.folder.path(rel);
+  }
+
+  uri(rel) {
+    return pathToFileURL(this.path(rel)).href;
+  }
+
+  write(rel, content) {
+    this.folder.write(rel, content);
+  }
+
+  read(rel) {
+    return fs.readFileSync(this.path(rel), "utf8");
+  }
+
+  send(msg) {
+    const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+    this.server.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
+    this.server.stdin.write(body);
+  }
+
+  open(rel, text = this.read(rel)) {
+    this.docs.set(rel, 1);
+    this.send({ method: "textDocument/didOpen", params: { textDocument: { uri: this.uri(rel), languageId: "latex", version: 1, text } } });
+  }
+
+  change(rel, text) {
+    const version = this.docs.get(rel) + 1;
+    this.docs.set(rel, version);
+    this.send({ method: "textDocument/didChange", params: { textDocument: { uri: this.uri(rel), version }, contentChanges: [{ text }] } });
+  }
+
+  /** Replaces 0-based line `line`, `old` before, as an editor would. */
+  editLine(rel, line, old, text) {
+    const version = this.docs.get(rel) + 1;
+    this.docs.set(rel, version);
+    const range = { start: { line, character: 0 }, end: { line, character: old.length } };
+    this.send({ method: "textDocument/didChange", params: { textDocument: { uri: this.uri(rel), version }, contentChanges: [{ range, text }] } });
+  }
+
+  /** Waits until no compile started or finished for a while, so reruns are over. */
+  async settled(quiet_ms = SETTLE_MS) {
+    let last = "";
+    let since = Date.now();
+    await until("a quiet server", () => {
+      const now = `${this.stderr.length} ${this.viewer?.done?.gen}`;
+      if (now !== last) [last, since] = [now, Date.now()];
+      return this.viewer?.done && Date.now() - since > quiet_ms;
+    });
+  }
+
+  close(rel) {
+    this.send({ method: "textDocument/didClose", params: { textDocument: { uri: this.uri(rel) } } });
+  }
+
+  async request(method, params) {
+    const id = ++this.id;
+    this.send({ id, method, params });
+    return (await until(method, () => this.messages.find((m) => m.id === id && !m.method))).result;
+  }
+
+  async shows(what, ok) {
+    await until("the preview server", () => this.viewer);
+    return this.viewer.shows(what, ok);
+  }
+
+  async stop() {
+    this.viewer?.sse.destroy();
+    const exited = new Promise((r) => (this.server.exitCode === null && this.server.signalCode === null ? this.server.once("exit", r) : r()));
+    this.server.kill("SIGTERM");
+    await exited;
+    this.folder.stop();
+  }
+}
+
+const CASES = {};
+
+/** Sub-files reached through `..` or a symlink follow the editor buffer. */
+CASES.sibling = async () => {
+  const p = new Preview({
+    "paper/main.tex": tex("\\input{../sections/intro}\n\n\\input{linked}"),
+    "sections/intro.tex": "alphaword\n",
+    "shared/real.tex": "charlieword\n",
+  });
+  fs.symlinkSync("../shared/real.tex", p.path("paper/linked.tex"));
+  p.open("sections/intro.tex");
+  await p.shows("alphaword", "alphaword");
+  p.change("sections/intro.tex", "bravoword\n");
+  await p.shows(null, "bravoword");
+  p.open("paper/linked.tex");
+  p.change("paper/linked.tex", "deltaword\n");
+  await p.shows(null, "deltaword");
+};
+
+/** Lua that leaves a hidden (unwatched) file in the project, telling a test how far TeX got. */
+const mark = (name) => `io.open(os.getenv("LTXP_PROJECT") .. "/.${name}", "w"):close()`;
+
+/** Keeps TeX busy for `s` seconds or more. */
+const busyFor = (s) => `\\directlua{local t = os.time() while os.time() - t <= ${s} do end}`;
+
+/** A data file changed while TeX runs reaches the preview. */
+CASES.changeDuringRun = async () => {
+  const data = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/data.csv") tex.sprint(f:read("l")) f:close() ${mark("read")}}`;
+  const doc = `\\documentclass{article}\n\\begin{document}\nalphaword\n\n${data}\n\n${busyFor(3)}\n\\end{document}\n`;
+  const p = new Preview({ "main.tex": doc, "data.csv": "olddata\n" });
+  p.open("main.tex");
+  await p.shows(null, "olddata");
+  await p.settled();
+  fs.rmSync(p.path(".read"));
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await until("TeX to read the data", () => fs.existsSync(p.path(".read")));
+  p.write("data.csv", "newdata\n");
+  await p.shows(null, (t) => t.includes("newdata") && t.includes("bravoword"));
+};
+
+/** A file that TeX's own tools rewrite differently on every run compiles ever more rarely. */
+CASES.toolOutput = async () => {
+  const doc = tex(`alphaword\n\n\\directlua{os.execute("date +" .. string.char(37, 115, 37, 78) .. " > stamp.csv")}\n${busyFor(1)}`);
+  const p = new Preview({ "main.tex": doc });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  const n_runs = () => p.stderr.match(/cold start|resume after/g).length;
+  await sleep(45_000);
+  // the first compile, its rerun, 2 at once, then after 1, 2, 4, 8 and 16 s
+  if (n_runs() > 9) throw new Error(`compiles again and again:\n${p.stderr}`);
+};
+
+/** Each of many saves made while the one before compiles reaches the preview. */
+CASES.savesDuringRuns = async () => {
+  const data = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/data.csv") tex.sprint(f:read("l")) f:close() ${mark("read")}}`;
+  const p = new Preview({ "main.tex": tex(`${data}\n\n${busyFor(2)}`), "data.csv": "version0\n" });
+  p.open("main.tex");
+  await p.shows(null, "version0");
+  await p.settled(Math.max(6000, SETTLE_MS));
+  fs.rmSync(p.path(".read"));
+  p.write("data.csv", "version1\n");
+  for (let v = 2; v <= 5; v++) {
+    await until(`TeX to read version ${v - 1}`, () => fs.existsSync(p.path(".read")));
+    fs.rmSync(p.path(".read"));
+    p.write("data.csv", `version${v}\n`);
+  }
+  await p.shows(null, "version5");
+};
+
+/** A closed file put back on disk to what it was before it was edited shows as that. */
+CASES.revertAfterClose = async () => {
+  const p = new Preview({ "main.tex": tex("\\input{chap}"), "chap.tex": "alphaword\n" });
+  p.open("main.tex");
+  p.open("chap.tex");
+  await p.shows(null, "alphaword");
+  await p.settled();
+  p.editLine("chap.tex", 0, "alphaword", "bravoword");
+  p.write("chap.tex", "bravoword\n");
+  await p.shows(null, "bravoword");
+  await p.settled();
+  p.close("chap.tex");
+  await sleep(1000);
+  p.write("chap.tex", "alphaword\n");
+  await p.shows(null, "alphaword");
+};
+
+/** A TeX process that dies is reported, and later changes compile again. */
+CASES.deadProcess = async () => {
+  // kills TeX itself while `die.flag` (unwatched) is in the project
+  const die = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/die.flag") if f then os.execute("kill -9 $PPID") end}`;
+  const data = `\\directlua{local f = io.open(os.getenv("LTXP_PROJECT") .. "/data.csv") tex.sprint(f:read("l")) f:close()}`;
+  const p = new Preview({ "main.tex": tex(`alphaword\n\n${data}\n\n${die}`), "data.csv": "olddata\n", "die.flag": "" });
+  const reports = () => p.messages.filter((m) => m.method === "window/showMessage" && m.params.message.includes("stopped unexpectedly")).length;
+  p.open("main.tex");
+  await until("a report of the dead first compile", () => reports() === 1);
+  fs.rmSync(p.path("die.flag"));
+  p.write("data.csv", "newdata\n");
+  await p.shows(null, "newdata");
+  await p.settled();
+  p.write("die.flag", "");
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await until("a report of the dead resumed compile", () => reports() === 2);
+  fs.rmSync(p.path("die.flag"));
+  p.write("data.csv", "lastdata\n");
+  await p.shows(null, "lastdata");
+};
+
+/** Errors in files with long paths reach the editor and the preview. */
+CASES.longPathError = async () => {
+  const chapter = "a-folder-with-a-rather-long-name/and-a-chapter-with-a-long-name-too.tex";
+  const p = new Preview({ "main.tex": tex(`\\input{${chapter}}`), [chapter]: "word \\nosuchcommand\n" });
+  p.open("main.tex");
+  const found = () => p.messages.find((m) => m.method === "textDocument/publishDiagnostics" && m.params.uri === p.uri(chapter) && m.params.diagnostics.length);
+  const { params } = await until("a diagnostic in the chapter", found);
+  const [d] = params.diagnostics;
+  if (d.range.start.line !== 0 || !d.message.startsWith("Undefined control sequence")) throw new Error(`wrong diagnostic ${JSON.stringify(d)}`);
+};
+
+/** Runs `test(p, preview, remote)` against a headless Neovim with the plugin, in a project of
+ * `files`; `preview(rel)` runs `:LtxpPreview` there and follows the page that opens. */
+async function inNeovim(files, test) {
+  const p = new Folder({
+    ...files,
+    "init.lua": `vim.opt.rtp:prepend(${JSON.stringify(path.join(ROOT, "editors/nvim"))})
+vim.cmd("filetype plugin on")
+vim.o.hidden = true
+vim.ui.open = function(url) vim.g.opened = url return {} end
+require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })`,
+  });
+  const sock = p.path(".nvim.sock");
+  const nvim = spawn("nvim", ["--headless", "--listen", sock, "-u", p.path("init.lua")], { cwd: p.dir, stdio: "ignore" });
+  const remote = (expr) => execFileSync("nvim", ["--server", sock, "--remote-expr", expr], { stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
+  const viewers = [];
+  const preview = async (rel) => {
+    remote(`execute("let g:opened = '' | edit ${p.path(rel)} | LtxpPreview")`);
+    const url = await until(`a preview of ${rel}`, () => remote("get(g:, 'opened', '')"));
+    viewers.push(new Viewer(url, p.path(".preview.pdf")));
+    return viewers.at(-1);
+  };
+  try {
+    await until("Neovim", () => fs.existsSync(sock));
+    await test(p, preview, remote);
+  } finally {
+    for (const v of viewers) v.sse.destroy();
+    const exited = new Promise((r) => nvim.once("exit", r));
+    nvim.kill("SIGTERM");
+    await exited;
+    p.stop();
+  }
+}
+
+/** In Neovim, previewing a second paper of the same repository shows that paper. */
+CASES.nvimSecondPaper = () => inNeovim(
+  { "a/main.tex": tex("alphaword\\input{sec}"), "a/sec.tex": "sectionword\n", "b/main.tex": tex("bravoword") },
+  async (p, preview) => {
+    const shows = async (rel, word) => {
+      const v = await preview(rel);
+      await v.shows(null, word);
+      return v.url;
+    };
+    const a = await shows("a/main.tex", "alphaword");
+    const b = await shows("b/main.tex", "bravoword");
+    if (a === b) throw new Error("both papers have one preview");
+    if ((await shows("a/sec.tex", "sectionword")) !== a) throw new Error("a sub-file of the first paper left its preview");
+    if ((await shows("b/main.tex", "bravoword")) !== b) throw new Error("previewing again started another preview");
+  },
+);
+
+/** With two papers in one folder, a sub-file of the second stays with the second's preview. */
+CASES.nvimSharedFolder = () => inNeovim(
+  { "a.tex": tex("alphaword"), "b.tex": tex("bravoword\\input{bch}"), "bch.tex": "sectionword\n" },
+  async (p, preview, remote) => {
+    await (await preview("a.tex")).shows(null, "alphaword");
+    const b = await preview("b.tex");
+    await b.shows(null, "sectionword");
+    const again = await preview("bch.tex");
+    if (again.url !== b.url) throw new Error(`the sub-file opened ${again.url}, not ${b.url}`);
+    remote("setline(1, 'typedword')");
+    remote('execute("doautocmd TextChanged")');
+    await b.shows(null, "typedword");
+    const n_clients = remote("luaeval('#vim.lsp.get_clients({ name = \"ltxp\" })')");
+    if (n_clients !== "2") throw new Error(`${n_clients} previews for 2 papers`);
+  },
+);
+
+/** A large file in TeX's output folder is shared by the processes, not copied for each. */
+CASES.largeOutputFile = async () => {
+  const MIB = 1 << 20;
+  const SIZE = 32 * MIB;
+  const write = `\\directlua{local f = assert(io.open("big.dat", "w")) f:write(string.rep("x", ${SIZE})) f:close()}`;
+  const readBack = `\\directlua{tex.sprint("size" .. lfs.attributes("big.dat", "size"))}`;
+  const paragraphs = Array.from({ length: 12 }, (_, i) => `\\directlua{local t = os.clock() while os.clock() - t < 0.07 do end}paragraph ${i}.`);
+  const p = new Preview({ "main.tex": tex(`alphaword\n\n${write}\n\n${paragraphs.join("\n\n")}\n\n${readBack}`) });
+  p.open("main.tex");
+  await p.shows(null, `size${SIZE}`);
+  await p.settled();
+  // below the write, then above it, so that a resumed process writes the file again
+  let last = 2 + 4 + 2 * (paragraphs.length - 1);
+  p.editLine("main.tex", last, paragraphs.at(-1), "changedword.");
+  await p.shows(null, (t) => t.includes("changedword") && t.includes(`size${SIZE}`));
+  await p.settled();
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await p.shows(null, (t) => t.includes("bravoword") && t.includes(`size${SIZE}`));
+  await p.settled();
+  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+  const run = fs.realpathSync(path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`))));
+  const inodes = new Map();
+  for (const entry of fs.readdirSync(run, { recursive: true })) {
+    const stat = fs.lstatSync(path.join(run, entry), { throwIfNoEntry: false });
+    if (stat?.isFile()) inodes.set(stat.ino, stat.size);
+  }
+  const disk = [...inodes.values()].reduce((a, b) => a + b, 0);
+  // the shared copy, and one for each run that wrote the file itself
+  if (disk > 4 * SIZE) throw new Error(`the run dir holds ${disk / MIB} MiB`);
+  if (!fs.existsSync("/proc/self/smaps_rollup")) return;
+  let memory = 0;
+  let n_processes = 0;
+  for (const pid of fs.readdirSync("/proc").filter((d) => /^\d+$/.test(d))) {
+    try {
+      if (!fs.readFileSync(`/proc/${pid}/environ`, "utf8").includes(`LTXP_RUN=${run}\0`)) continue;
+      memory += Number(/^Pss:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8"))?.[1] ?? 0) * 1024;
+      n_processes++;
+    } catch {}
+  }
+  if (n_processes < 8 || memory > 12 * SIZE) throw new Error(`${n_processes} processes take ${memory / MIB} MiB`);
+};
+
+/** `\\include`d chapters in sub-folders compile, with their references and citations. */
+CASES.includeSubfolder = async () => {
+  const main = tex("See section~\\ref{sec:two}.\n\\include{chapters/one}\n\\include{chapters/deep/two}\n\\bibliographystyle{plain}\n\\bibliography{refs}");
+  const p = new Preview({
+    "main.tex": main,
+    "chapters/one.tex": "\\section{One}\nalphaword \\cite{knuth}.\n",
+    // slow enough for a snapshot between the paragraphs, with the chapter's `.aux` open
+    "chapters/deep/two.tex": "\\section{Two}\\label{sec:two}\n\\directlua{local t = os.clock() while os.clock() - t < 0.1 do end}echoword\n\ncharlieword\n",
+    "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n",
+  });
+  p.open("main.tex");
+  const complete = (word) => (t) => t.includes(word) && t.includes("See section 2.") && t.includes("[1]") && t.includes("Citedtitle");
+  await p.shows("the chapters, reference and citation", complete("charlieword"));
+  p.open("chapters/deep/two.tex");
+  await p.settled();
+  p.editLine("chapters/deep/two.tex", 3, "charlieword", "deltaword");
+  await p.shows("the edit, reference and citation", complete("deltaword"));
+};
+
+/** An incremental compile keeps the bibliography and table of contents, without a full one. */
+CASES.incrementalKeepsAux = async () => {
+  const body = "Abstract alphaword \\cite{knuth}.\n\n\\tableofcontents\n\\section{Headingword}\nText.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
+  const p = new Preview({ "main.tex": tex(body), "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n" });
+  p.open("main.tex");
+  const complete = (t) => t.includes("Citedtitle") && t.includes("Contents") && t.split("Headingword").length === 3;
+  await p.shows("the bibliography and contents", complete);
+  await p.settled();
+  const n_cold = () => p.stderr.match(/cold start/g).length;
+  const before = n_cold();
+  p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
+  await p.shows(null, "bravoword");
+  await p.settled();
+  const text = await p.viewer.text();
+  if (!complete(text)) throw new Error(`incomplete after the edit:\n${text}`);
+  if (n_cold() !== before) throw new Error(`the edit caused a full compile:\n${p.stderr}`);
+};
+
+/** A click after a final accented letter still moves the editor. */
+CASES.clickAfterAccent = async () => {
+  const line = "Several plain words, then the last ones end in café";
+  const p = new Preview({ "main.tex": tex(line) });
+  p.open("main.tex");
+  await p.shows(null, "café");
+  await p.settled();
+  const click = { url: p.viewer.done.url, page: 1, x: 200, y: 130, before: "wordsthenthelastonesendincafe", after: "" };
+  await new Promise((r) => http.request(new URL("/click", p.viewer.url), { method: "POST" }, (res) => res.resume().on("end", r)).end(JSON.stringify(click)));
+  const jump = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection));
+  const { line: l, character } = jump.params.selection.start;
+  if (l !== 2 || character !== line.length) throw new Error(`jumped to ${l}:${character}`);
+};
+
+/** A clone that cannot get its own output files does not write into its snapshot's. */
+CASES.detachFailure = async () => {
+  const p = new Preview({ "main.tex": tex("alphaword") });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  await p.settled();
+  const [, generation] = /out\/g(\d+)\//.exec(p.viewer.done.url);
+  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
+  // a folder where the next clone wants its log file, standing in for a full disk
+  fs.mkdirSync(path.join(run, `g${Number(generation) + 1}`, "main.log"), { recursive: true });
+  const log = path.join(run, `g${generation}`, "main.log");
+  // held open, as the run dir it is in may be cleaned up meanwhile
+  const fd = fs.openSync(log, "r");
+  const contents = () => {
+    const bytes = Buffer.alloc(fs.fstatSync(fd).size);
+    fs.readSync(fd, bytes, 0, bytes.length, 0);
+    return bytes.toString("latin1");
+  };
+  const before = contents();
+  p.editLine("main.tex", 2, "alphaword", "bravoword");
+  await p.shows(null, "bravoword");
+  const after = contents();
+  fs.closeSync(fd);
+  if (after !== before) throw new Error("the failed clone wrote into an earlier log");
+};
+
+/** A new file under a symlinked folder keeps following the editor once saved. */
+CASES.newFileThroughSymlink = async () => {
+  const p = new Preview({ "main.tex": tex("mainword"), "real/.keep": "" });
+  fs.symlinkSync("real", p.path("link"));
+  p.open("main.tex");
+  await p.shows(null, "mainword");
+  await p.settled();
+  p.open("link/new.tex", "");
+  p.change("link/new.tex", "alphaword\n");
+  p.write("link/new.tex", "alphaword\n");
+  p.editLine("main.tex", 2, "mainword", "mainword \\input{link/new}");
+  await p.shows(null, "alphaword");
+  p.change("link/new.tex", "bravoword\n");
+  await p.shows(null, "bravoword");
+};
+
+/** Inputs deeper than the folders the watcher scans are still followed. */
+CASES.deepInput = async () => {
+  const chapter = "a/b/c/d/e/f/chap.tex";
+  const p = new Preview({ "main.tex": tex(`\\input{${chapter}}`), [chapter]: "alphaword\n" }, { disk: "main.tex" });
+  await p.shows(null, "alphaword");
+  await p.settled();
+  p.write(chapter, "bravoword\n");
+  await p.shows(null, "bravoword");
+};
+
+/** Deleting an input shows in the preview. */
+CASES.deletedInput = async () => {
+  const p = new Preview({ "main.tex": tex("\\IfFileExists{chap.tex}{\\input{chap}}{gonemarker}"), "chap.tex": "alphaword\n" }, { disk: "main.tex" });
+  await p.shows(null, "alphaword");
+  await p.settled();
+  fs.rmSync(p.path("chap.tex"));
+  await p.shows(null, "gonemarker");
+};
+
+/** A taken viewer port is reported in the editor. */
+CASES.portInUse = async () => {
+  const taken = net.createServer().listen(0, "127.0.0.1");
+  await new Promise((r) => taken.once("listening", r));
+  try {
+    const p = new Preview({ "main.tex": tex("alphaword") }, { env: { LTXP_PORT: String(taken.address().port) } });
+    p.open("main.tex");
+    await until("a message about the port", () => p.messages.find((m) => m.method === "window/showMessage" && m.params.message.includes("port")));
+  } finally {
+    taken.close();
+  }
+};
+
+const bibEntry = (title) => `@book{knuth, author={Donald Knuth}, title={${title}}, year={1984}, publisher={AW}}\n`;
+const cited = "Abstract alphaword \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
+
+/** A file written during the compile that bibtex follows does not cost the citations. */
+CASES.changeBeforeBibtex = async () => {
+  const p = new Preview({ "main.tex": tex(`\\directlua{${mark("started")}}\n${busyFor(2)}\n${cited}`), "refs.bib": bibEntry("Citedtitle") });
+  p.open("main.tex");
+  await until("TeX to start", () => fs.existsSync(p.path(".started")));
+  p.write("other.png", "not read by TeX");
+  await p.shows("the citation", (t) => t.includes("Citedtitle") && t.includes("[1]"));
+};
+
+/** A `.bib` change still arrives when the user types while bibtex runs on it. */
+CASES.editDuringBibtex = async () => {
+  const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, "bibtex")).find((f) => fs.existsSync(f));
+  // the real bibtex, slowed so that the edit surely happens while it runs
+  const slow = new Folder({});
+  fs.writeFileSync(slow.path("bibtex"), `#!/bin/sh\ntouch '${slow.path("started")}'\nsleep 3\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  try {
+    const p = new Preview({ "main.tex": tex(cited), "refs.bib": bibEntry("Oldtitle") }, { env: { PATH: `${slow.dir}${path.delimiter}${process.env.PATH}` } });
+    p.open("main.tex");
+    await p.shows(null, "Oldtitle");
+    await p.settled(Math.max(6000, SETTLE_MS));
+    fs.rmSync(slow.path("started"));
+    p.write("refs.bib", bibEntry("Newtitle"));
+    await until("bibtex to start", () => fs.existsSync(slow.path("started")));
+    p.editLine("main.tex", 2, "Abstract alphaword \\cite{knuth}.", "Abstract bravoword \\cite{knuth}.");
+    await p.shows("the new title and text", (t) => t.includes("Newtitle") && t.includes("bravoword"));
+  } finally {
+    slow.stop();
+  }
+};
+
+const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
+let n_failed = 0;
+for (const name of names) {
+  try {
+    await CASES[name]();
+  } catch (e) {
+    n_failed++;
+    console.log(`FAIL ${name}: ${e.message}`);
+    if (process.env.LTXP_TEST_LOG) for (const p of Preview.all) console.log(p.stderr.slice(-4000));
+  }
+  for (const p of Preview.all.splice(0)) await p.stop();
+}
+console.log(`${names.length - n_failed}/${names.length} passed`);
+process.exit(n_failed ? 1 : 0);

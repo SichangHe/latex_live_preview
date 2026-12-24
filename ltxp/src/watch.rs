@@ -2,7 +2,7 @@
 //! is portable (Linux, macOS) and copes with new directories and atomic renames alike.
 use crate::Msg;
 use crate::sandbox::{SHARED_MARK, shared_root};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, SystemTime};
@@ -23,6 +23,13 @@ fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u
     while let Some((dir, depth)) = stack.pop() {
         n_dirs += 1;
         if n_dirs > MAX_DIRS {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let root = root.display();
+                crate::log(&format!(
+                    "{root} has over {MAX_DIRS} folders; not watching all"
+                ));
+            });
             break;
         }
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -51,7 +58,7 @@ fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u
     files
 }
 
-/// Sends `Msg::Fs(path)` for each file under `root` passing `want` that appears or changes,
+/// Sends `Msg::Fs(path)` for each file under `root` passing `want` that appears, changes or goes,
 /// for the mark of each shared folder there or above, also those that exist already,
 /// and for each changing file received on `extra` (inputs outside `root`, e.g. `../x.tex`).
 pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, tx: Sender<Msg>) {
@@ -69,20 +76,33 @@ pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, t
         };
         let mut seen = scan_all(&extras);
         seen.retain(|path, _| !path.ends_with(SHARED_MARK));
+        // gone at the last poll; an editor's save can leave a file missing for a moment
+        let mut missing = HashSet::new();
         loop {
             std::thread::sleep(POLL);
             for p in extra.try_iter() {
+                // keep an older stamp: the file may have changed since the last poll
                 if let Some(s) = stamp(&p) {
-                    seen.insert(p.clone(), s);
+                    seen.entry(p.clone()).or_insert(s);
                 }
                 extras.push(p);
             }
-            let now = scan_all(&extras);
+            let mut now = scan_all(&extras);
+            let mut still_missing = HashSet::new();
+            for (path, stamp) in seen.iter().filter(|(p, _)| !now.contains_key(*p)) {
+                if !missing.contains(path) {
+                    still_missing.insert((path.clone(), *stamp));
+                } else if tx.send(Msg::Fs(path.clone())).is_err() {
+                    return;
+                }
+            }
+            missing = still_missing.iter().map(|(p, _)| p.clone()).collect();
             for (path, stamp) in &now {
                 if seen.get(path) != Some(stamp) && tx.send(Msg::Fs(path.clone())).is_err() {
                     return;
                 }
             }
+            now.extend(still_missing);
             seen = now;
         }
     });

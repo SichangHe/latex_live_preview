@@ -150,7 +150,11 @@ fn match_in(c: &Click, text: &str, line: usize) -> Option<(usize, usize, usize)>
         let off = idx
             .get(pos)
             .map(|i| lo + i)
-            .or_else(|| idx.last().map(|i| lo + i + 1));
+            // past the last letter, which may take several bytes
+            .or_else(|| {
+                let last = lo + idx.last()?;
+                Some(last + text[last..].chars().next().map_or(0, char::len_utf8))
+            });
         (score, off)
     };
     let hi = starts

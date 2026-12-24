@@ -1,6 +1,8 @@
 //! The server's remaining decisions, kept pure: parsing driver event lines, when to rerun TeX
 //! (and bibtex/biber) so cross-references settle, and what a file change on disk triggers.
 use crate::sched::{Event, Gen, Pid};
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use vstd::prelude::*;
 
 /// A driver event line (`GEN KIND ...`, see `engine/driver.lua`), with input files still raw
@@ -120,27 +122,29 @@ pub enum DiskChange {
     Edit(usize),
     /// a `.bib` changed: rerun bibtex/biber and recompile
     Bib,
+    /// a non-input changed while TeX ran: decide after the run (`Deferred`)
+    Later,
     /// something else the build uses (image, package) changed: recompile from scratch,
     /// seeded with the last done PDF's aux files if there is one
     Cold,
 }
 
 /// Decides what a changed file triggers. A file open in the editor is the editor's to report;
-/// unchanged content is no change; while TeX runs, a non-input written is attributed to TeX's
-/// own shell-escape tools, whose output may differ on every run, so reacting would loop.
+/// unchanged content is no change; a non-input written while TeX runs waits for the run to end,
+/// since it may be someone's change or the output of TeX's own shell-escape tools.
 /// `first_diff` is the first changed line of an input whose old text is known (else 0).
 pub fn disk_change(in_editor: bool, content_changed: bool, is_input: bool, busy: bool, is_bib: bool, first_diff: usize) -> (r: DiskChange)
     ensures
         (in_editor || !content_changed) ==> r == DiskChange::Ignore,
         r is Edit ==> is_input,
-        (!is_input && busy) ==> r == DiskChange::Ignore,
+        r == DiskChange::Later <==> (!in_editor && content_changed && !is_input && busy),
 {
     if in_editor || !content_changed {
         DiskChange::Ignore
     } else if is_input {
         DiskChange::Edit(first_diff)
     } else if busy {
-        DiskChange::Ignore
+        DiskChange::Later
     } else if is_bib {
         DiskChange::Bib
     } else {
@@ -149,6 +153,69 @@ pub fn disk_change(in_editor: bool, content_changed: bool, is_input: bool, busy:
 }
 
 } // verus!
+
+/// Runs in a row during which a file may change and still be applied at once; after more, it
+/// looks written by TeX's own tools, and applying it at once would compile forever.
+const MAX_DEFERRED_STREAK: u32 = 2;
+/// The longest wait before applying such a file.
+const MAX_RETRY_DELAY_S: u32 = 3600;
+
+/// Changes to non-inputs seen while TeX ran, to apply once it is idle. None is ever dropped: a
+/// file that keeps changing during runs is applied after a delay that doubles each time.
+#[derive(Debug)]
+pub struct Deferred<F> {
+    pending: HashSet<F>,
+    /// finished runs in a row during which each file changed
+    streak: HashMap<F, u32>,
+    /// files to be applied when their delay is over
+    waiting: HashSet<F>,
+}
+
+impl<F> Default for Deferred<F> {
+    fn default() -> Self {
+        Self {
+            pending: HashSet::new(),
+            streak: HashMap::new(),
+            waiting: HashSet::new(),
+        }
+    }
+}
+
+impl<F: Eq + Hash + Clone> Deferred<F> {
+    pub fn note(&mut self, file: F) {
+        self.pending.insert(file);
+    }
+
+    /// A run ended and no other started: the changed files, each with the seconds to wait before
+    /// applying it (then call `retry_due`). A file already waiting is not listed again.
+    pub fn after_run(&mut self) -> Vec<(F, u32)> {
+        let (pending, waiting) = (&self.pending, &self.waiting);
+        self.streak
+            .retain(|f, _| pending.contains(f) || waiting.contains(f));
+        let mut apply = vec![];
+        for file in self.pending.drain() {
+            if self.waiting.contains(&file) {
+                continue;
+            }
+            let n = self.streak.entry(file.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+            let delay_s = match n.checked_sub(MAX_DEFERRED_STREAK + 1) {
+                None => 0,
+                Some(doublings) => (1 << doublings.min(12)).min(MAX_RETRY_DELAY_S),
+            };
+            if delay_s > 0 {
+                self.waiting.insert(file.clone());
+            }
+            apply.push((file, delay_s));
+        }
+        apply
+    }
+
+    /// The wait for `file` is over.
+    pub fn retry_due(&mut self, file: &F) {
+        self.waiting.remove(file);
+    }
+}
 
 /// Index of the first line where `a` and `b` differ (their common line count if one is a
 /// prefix of the other).

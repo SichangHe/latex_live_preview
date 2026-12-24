@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -54,21 +54,33 @@ pub struct Engine {
     stopped: bool,
 }
 
-/// Hash of the aux files (`.aux`, `.bbl`, `.toc`, ...) in `dir`.
+/// The aux files (`.aux`, `.bbl`, `.toc`, ...) under `dir`, as sorted relative paths: `\include`
+/// writes them into sub-folders.
+fn seed_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for e in fs::read_dir(dir.join(&folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let file = folder.join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(file);
+            } else if !NOT_SEED.iter().any(|s| file.as_os_str() == *s) {
+                files.push(file);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Hash of the aux files in `dir`.
 pub fn seed_sig(dir: &Path) -> u64 {
-    let mut names: Vec<_> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name())
-        .collect();
-    names.sort();
     let mut h = DefaultHasher::new();
-    for n in names.iter().filter(|n| {
-        !NOT_SEED
-            .iter()
-            .any(|s| n.as_encoded_bytes() == s.as_bytes())
-    }) {
+    for n in seed_files(dir) {
         n.hash(&mut h);
         fs::read(dir.join(n)).unwrap_or_default().hash(&mut h);
     }
@@ -171,6 +183,24 @@ impl Engine {
         self.sched.reads(&file.to_path_buf())
     }
 
+    /// The processes compiling now that no longer exist.
+    pub fn gone(&self) -> Vec<i32> {
+        // SAFETY: signal 0 only asks whether the process exists
+        let gone = |pid| {
+            let failed = unsafe { libc::kill(pid, 0) } != 0;
+            failed
+                // not merely forbidden to signal it, as in a sandbox
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        let running = self.sched.running().iter();
+        running.copied().filter(|&pid| gone(pid)).collect()
+    }
+
+    /// See `Scheduler::on_dead`.
+    pub fn on_dead(&mut self, pid: i32) -> bool {
+        self.sched.on_dead(pid)
+    }
+
     /// A generation is compiling.
     pub fn busy(&self) -> bool {
         self.sched.busy()
@@ -243,17 +273,15 @@ impl Engine {
         if let Err(e) = fs::create_dir(&dir) {
             return crate::log(&format!("gen {generation}: {e}"));
         }
-        for e in seed_dir
-            .and_then(|d| fs::read_dir(d).ok())
+        for (seed, file) in seed_dir
             .into_iter()
-            .flatten()
-            .flatten()
+            .flat_map(|d| seed_files(d).into_iter().map(move |f| (d, f)))
         {
-            if !NOT_SEED
-                .iter()
-                .any(|s| e.file_name().as_encoded_bytes() == s.as_bytes())
-            {
-                let _ = fs::copy(e.path(), dir.join(e.file_name()));
+            let to = dir.join(&file);
+            let _ = to.parent().map(fs::create_dir_all);
+            if fs::copy(seed.join(file), &to).is_ok() {
+                // a shared large file is read-only; this copy is this run's own
+                let _ = fs::set_permissions(to, fs::Permissions::from_mode(0o644));
             }
         }
         let project = self.main_tex.parent().unwrap_or(Path::new("/"));
@@ -276,6 +304,8 @@ impl Engine {
             ])
             .current_dir(&dir)
             .env("TEXINPUTS", texinputs)
+            // unwrapped log lines, which `-file-line-error` messages are read from
+            .env("max_print_line", "10000")
             .env("LTXP_PROJECT", project)
             .env("LTXP_NATIVE", &self.native)
             .env("LTXP_EVENTS", self.run_dir.join("ev"))

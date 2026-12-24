@@ -28,6 +28,33 @@ for _, f in ipairs({ "execute", "spawn", "exec" }) do
     end
   end
 end
+--- A large file of the run that a resumed process finds is a read-only link shared with other
+--- processes (see `ltxpfork`): before writing it, gives this one its own.
+local function unshare(name, keep)
+  if name:sub(1, 1) == "/" then return end
+  local a = lfs.attributes(name)
+  if not a or a.nlink < 2 or a.permissions ~= "r--r--r--" then return end
+  local old
+  if keep then
+    local f = io.open(name, "rb")
+    old = f:read("a")
+    f:close()
+  end
+  os.remove(name)
+  if old then
+    local f = io.open(name, "wb")
+    f:write(old)
+    f:close()
+  end
+end
+local orig_open = io.open
+io.open = function(name, mode, ...)
+  if type(name) == "string" and type(mode) == "string" and mode:find("[wa+]") then
+    unshare(name, not mode:find("w"))
+  end
+  return orig_open(name, mode, ...)
+end
+
 local orig_popen = io.popen
 io.popen = function(cmd, ...)
   return orig_popen(type(cmd) == "string" and cd_project .. cmd or cmd, ...)
@@ -35,7 +62,8 @@ end
 local max_read = {}
 
 local function read_lines(path)
-  local f = io.open(shadow .. path, "rb") or io.open(path, "rb")
+  -- The server names shadows by real path; TeX may ask through `..` or a symlink.
+  local f = io.open(shadow .. (F.realpath(path) or path), "rb") or io.open(path, "rb")
   if not f then return nil end
   local s = f:read("a")
   f:close()
@@ -77,6 +105,20 @@ luatexbase.add_to_callback("find_image_file", function(name)
   return resolve(name, "graphic/figure") or name
 end, "ltxp.find_image_file")
 
+--- `\openout chapters/x.aux`, as `\include` does, needs the folder in this process's output dir.
+luatexbase.add_to_callback("find_write_file", function(_, name)
+  unshare(name)
+  if name:sub(1, 1) ~= "/" then
+    local dir = ""
+    for part in name:gmatch("([^/]*)/") do
+      dir = dir .. part
+      if part ~= ".." then lfs.mkdir(dir) end
+      dir = dir .. "/"
+    end
+  end
+  return name
+end, "ltxp.find_write_file")
+
 --- Serves every input file from memory so a resumed snapshot can swap in new content
 --- while keeping its line position.
 luatexbase.add_to_callback("open_read_file", function(name)
@@ -110,7 +152,11 @@ local exit_msg = "done " .. lfs.currentdir()
 local function become(dir, msg)
   lfs.mkdir(dir)
   local err = F.detach(dir)
-  if err then emit("error", "detach", err) end
+  if err then
+    -- Outputs not yet redirected are still the parent's: writing on would corrupt them.
+    emit("error", "detach", err)
+    F.exit(1)
+  end
   exit_msg = msg
 end
 
@@ -121,12 +167,15 @@ end
 local function park()
   local fd = F.mkfifo(run_dir .. "/snap-" .. F.getpid())
   emit("snap", page, sub, F.getpid(), encode_max_read())
+  -- The server cannot wait for clones, so it polls their PIDs; a zombie would look alive.
+  F.autoreap(true)
   while true do
     local cmd = F.readline(fd)
     local new_gen = cmd:match("^go (%d+)$")
     if not new_gen then F.exit(0) end
     F.reap()
     if F.fork(false) == 0 then
+      F.autoreap(false)
       collectgarbage("stop")
       gen, start_page, last_finish_s = tonumber(new_gen), page, 0
       local dir = run_dir .. "/g" .. gen

@@ -12,14 +12,14 @@ mod watch;
 
 use engine::{Engine, Kind, Pdf, seed_sig};
 use ltxp_core::policy::{
-    Bib, DiskChange, Rerun, bib_tool, disk_change, first_diff_line, rerun_decision,
+    Bib, Deferred, DiskChange, Rerun, bib_tool, disk_change, first_diff_line, rerun_decision,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Sender, channel};
@@ -32,6 +32,10 @@ const MAIN_SEARCH_UP: usize = 4;
 /// Stop the main-file search after this many `.tex` files.
 const MAIN_SEARCH_FILES: usize = 2000;
 const GC_INTERVAL: Duration = Duration::from_secs(10);
+/// How often to check for dead TeX processes and old run dirs.
+const TICK: Duration = Duration::from_secs(1);
+/// How long after a run its tools' writes may still show: two polls of the watcher and some.
+const RUN_TAIL: Duration = Duration::from_millis(700);
 /// Extensions of files whose change on disk recompiles.
 const WATCHED_EXTS: [&str; 20] = [
     "tex", "sty", "cls", "clo", "cfg", "def", "fd", "lua", "bib", "bst", "bbx", "cbx", "png",
@@ -58,6 +62,12 @@ pub enum Msg {
     Fs(PathBuf),
     Tick,
     Watchdog(u64),
+    /// this compiling TeX process was gone a moment ago
+    Gone(i32),
+    /// generation `u64` finished a moment ago
+    RunEnded(u64),
+    /// the delay for a file that keeps changing during runs is over
+    Retry(PathBuf),
     /// `Engine::id`, generation, run's folder
     BibDone(u64, u64, PathBuf),
     Jump(PathBuf, usize, usize),
@@ -148,7 +158,7 @@ fn main() {
     let ttx = tx.clone();
     std::thread::spawn(move || {
         while ttx.send(Msg::Tick).is_ok() {
-            std::thread::sleep(GC_INTERVAL);
+            std::thread::sleep(TICK);
         }
     });
     let mut srv = Server {
@@ -251,6 +261,15 @@ struct Project {
     diagnosed: HashSet<PathBuf>,
     /// content hash of each watched file as last seen on disk
     disk_hash: HashMap<PathBuf, u64>,
+    /// bibtex/biber is running: its run counts as compiling, and no second one starts
+    bib_running: bool,
+    /// bibtex/biber must run again after the next compile: it was asked for while already
+    /// running, or what it wrote came too late for the compile it was meant for
+    bib_owed: bool,
+    /// generation that just finished, whose late writes still count as made during it
+    ending: Option<u64>,
+    /// non-inputs that changed during a run
+    deferred: Deferred<PathBuf>,
     /// last seen disk text of TeX inputs, to find the first changed line
     disk_text: HashMap<PathBuf, String>,
     /// argument-free text macros of the project's inputs, refreshed on each done PDF
@@ -265,6 +284,11 @@ impl Project {
             (p, None) => p.as_ref(),
             (_, d) => d.as_ref(),
         }
+    }
+
+    /// TeX or bibtex/biber is at work, or TeX only just stopped.
+    fn busy(&self) -> bool {
+        self.engine.busy() || self.bib_running || self.ending == Some(self.engine.generation())
     }
 
     fn broadcast(&mut self, v: &Value) {
@@ -356,7 +380,9 @@ impl Server {
                 let shared = |f: &PathBuf| sandbox::shared_root(&f.canonicalize().ok()?);
                 let shared: Vec<_> = inputs.iter().filter_map(shared).collect();
                 for f in inputs {
-                    if !f.starts_with(&p.root) && !f.to_string_lossy().contains("/texmf") {
+                    // inside `root` too: the watcher does not scan deep or huge trees fully
+                    let outside = !f.starts_with(&p.root);
+                    if (outside || watched(&f)) && !f.to_string_lossy().contains("/texmf") {
                         let _ = p.watch_extra.send(f.clone());
                     }
                     if let Ok(t) = std::fs::read_to_string(&f) {
@@ -396,20 +422,35 @@ impl Server {
                 self.found_shared(path.parent().map(Path::to_path_buf).into_iter().collect());
             }
             Msg::Fs(path) => self.on_fs(path),
-            Msg::Tick => self.gc_runs(),
+            Msg::Tick => {
+                self.gc_runs();
+                self.check_alive();
+            }
+            Msg::Gone(pid) => self.on_gone(pid),
+            Msg::RunEnded(generation) => {
+                if let Some(p) = &mut self.project
+                    && p.ending == Some(generation)
+                {
+                    p.ending = None;
+                    self.apply_deferred();
+                }
+            }
+            Msg::Retry(file) => {
+                if let Some(p) = &mut self.project {
+                    p.deferred.retry_due(&file);
+                    if p.busy() {
+                        p.deferred.note(file);
+                    } else {
+                        self.apply_changed(vec![file]);
+                    }
+                }
+            }
             Msg::Watchdog(g) => {
                 if let Some(p) = &mut self.project {
                     p.engine.on_watchdog(g);
                 }
             }
-            Msg::BibDone(id, g, dir) => {
-                if let Some(p) = &mut self.project
-                    && p.engine.id == id
-                    && p.engine.generation() == g
-                {
-                    p.engine.cold(Some(&dir));
-                }
-            }
+            Msg::BibDone(id, g, dir) => self.on_bib_done(id, g, &dir),
             Msg::Jump(file, line, col) => {
                 if !self.lsp {
                     return println!("{}:{}:{}", file.display(), line + 1, col + 1);
@@ -545,7 +586,9 @@ impl Server {
             .map_or_else(bind, Ok);
         let listener = match listener {
             Ok(l) => l,
-            Err(e) => return log(&format!("cannot listen on port {port}: {e}")),
+            Err(e) => {
+                return self.show_message(1, &format!("ltxp: cannot listen on port {port}: {e}"));
+            }
         };
         if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
             return log(&format!("cannot create {}: {e}", run_dir.display()));
@@ -589,6 +632,10 @@ impl Server {
             auto_reruns: 0,
             diagnosed: HashSet::new(),
             disk_hash: HashMap::new(),
+            bib_running: false,
+            bib_owed: false,
+            ending: None,
+            deferred: Deferred::default(),
             disk_text: HashMap::new(),
             macros: Default::default(),
         };
@@ -624,6 +671,27 @@ impl Server {
             }
         } else {
             let _ = self.outside.send(Outside::Open(url));
+        }
+    }
+
+    /// bibtex/biber finished its work for generation `generation` in `dir`.
+    fn on_bib_done(&mut self, id: u64, generation: u64, dir: &Path) {
+        let Some(p) = &mut self.project else { return };
+        if p.engine.id != id {
+            return; // from a preview that ended
+        }
+        p.bib_running = false;
+        if p.engine.generation() == generation {
+            return p.engine.cold(Some(dir));
+        }
+        // the user typed meanwhile: run it again for what is current now, or after that
+        p.bib_owed = true;
+        if !p.engine.busy()
+            && let Some(done) = p.done.clone()
+        {
+            p.bib_owed = false;
+            self.rerun_if_stale(&done, true);
+            self.apply_deferred();
         }
     }
 
@@ -664,7 +732,79 @@ impl Server {
             self.show_message(1, &format!("ltxp: LaTeX produced no PDF: {first}"));
         }
         self.publish_diagnostics(&pdf.dir);
-        self.rerun_if_stale(&pdf, false);
+        let owed = self
+            .project
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.bib_owed));
+        self.rerun_if_stale(&pdf, owed);
+        let Some(p) = &mut self.project else { return };
+        p.ending = Some(pdf.generation);
+        self.send_after(RUN_TAIL, Msg::RunEnded(pdf.generation));
+    }
+
+    fn send_after(&self, delay: Duration, msg: Msg) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Compiles again for what changed during the run that just ended.
+    fn apply_deferred(&mut self) {
+        let Some(p) = &mut self.project else { return };
+        if p.busy() {
+            return;
+        }
+        let due = p.deferred.after_run();
+        let mut now = vec![];
+        for (file, delay_s) in due {
+            if delay_s == 0 {
+                now.push(file);
+                continue;
+            }
+            let name = file.display();
+            log(&format!(
+                "{name} keeps changing during runs; next in {delay_s} s"
+            ));
+            self.send_after(Duration::from_secs(delay_s.into()), Msg::Retry(file));
+        }
+        self.apply_changed(now);
+    }
+
+    /// Compiles again for those of `files` whose content changed since TeX saw it.
+    fn apply_changed(&mut self, files: Vec<PathBuf>) {
+        let Some(p) = &mut self.project else { return };
+        let changed: Vec<PathBuf> = files
+            .into_iter()
+            .filter(|f| match std::fs::read(f) {
+                Ok(bytes) => {
+                    let h = content_hash(&bytes);
+                    p.disk_hash.insert(f.clone(), h) != Some(h)
+                }
+                // an input that was removed
+                Err(_) => {
+                    p.disk_hash.remove(f);
+                    p.disk_text.remove(f).is_some()
+                }
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        for f in &changed {
+            log(&format!("{} changed on disk during the run", f.display()));
+        }
+        p.auto_reruns = 0;
+        let bib = changed
+            .iter()
+            .any(|f| f.extension().is_some_and(|e| e == "bib"));
+        match p.done.clone() {
+            // bibtex/biber, then a compile that reads the other changed files too
+            Some(done) if bib => self.rerun_if_stale(&done, true),
+            Some(done) => p.engine.cold(Some(&done.dir)),
+            None => p.engine.cold(None),
+        }
     }
 
     /// Sends the errors of the run in `dir` (`-file-line-error` log lines) for project files.
@@ -716,8 +856,10 @@ impl Server {
                 p.auto_reruns += 1;
                 return p.engine.cold(Some(&pdf.dir));
             }
+            Rerun::BibThenCold if p.bib_running => return p.bib_owed = true,
             Rerun::BibThenCold => p.auto_reruns += 1,
         }
+        p.bib_running = true;
         let bib = if bib == Bib::Biber { "biber" } else { "bibtex" };
         let (id, inside, tx, generation, dir, root) = (
             p.engine.id,
@@ -752,6 +894,21 @@ impl Server {
     /// Removes run dirs the viewer no longer needs.
     fn gc_runs(&mut self) {
         let Some(p) = &self.project else { return };
+        // large files that runs share (see `ltxpfork`) and no run dir links to any more; a new one
+        // is not linked yet
+        for e in std::fs::read_dir(p.run_dir.join("store"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let unused = e.metadata().is_ok_and(|m| {
+                let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+                m.nlink() == 1 && age.is_some_and(|age| age > GC_INTERVAL)
+            });
+            if unused {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
         let keep: Vec<&Path> = [&p.done, &p.partial]
             .into_iter()
             .flatten()
@@ -783,6 +940,32 @@ impl Server {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
+    }
+
+    /// A process that just finished looks gone while its `done` event is still on the way, so
+    /// ask again after a moment.
+    fn check_alive(&mut self) {
+        let Some(p) = &self.project else { return };
+        for pid in p.engine.gone() {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(TICK);
+                let _ = tx.send(Msg::Gone(pid));
+            });
+        }
+    }
+
+    fn on_gone(&mut self, pid: i32) {
+        let Some(p) = &mut self.project else { return };
+        if !p.engine.on_dead(pid) {
+            return;
+        }
+        p.ending = None;
+        let msg = "LaTeX stopped unexpectedly (crashed or was killed); edit to compile again";
+        p.errors = json!({ "type": "errors", "messages": [msg], "noPdf": p.done.is_none() });
+        p.broadcast(&p.errors.clone());
+        self.show_message(1, &format!("ltxp: {msg}"));
+        self.apply_deferred();
     }
 
     /// Viewer click: jump the editor to the exact source character.
@@ -943,11 +1126,11 @@ impl Server {
     fn on_fs(&mut self, path: PathBuf) {
         let Some(p) = &mut self.project else { return };
         let Ok(bytes) = std::fs::read(&path) else {
-            return;
+            return self.on_removed(path);
         };
-        let mut h = DefaultHasher::new();
-        bytes.hash(&mut h);
-        let content_changed = p.disk_hash.insert(path.clone(), h.finish()) != Some(h.finish());
+        let h = content_hash(&bytes);
+        let old_hash = p.disk_hash.insert(path.clone(), h);
+        let content_changed = old_hash != Some(h);
         let is_input =
             path == p.main_tex || p.engine.reads(&path) || p.disk_text.contains_key(&path);
         let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -961,12 +1144,20 @@ impl Server {
             self.docs.contains_key(&path),
             content_changed,
             is_input,
-            p.engine.busy(),
+            p.busy(),
             is_bib,
             first_diff,
         );
         if change == DiskChange::Ignore {
             return;
+        }
+        if change == DiskChange::Later {
+            // forget this content, so that it still counts as a change after the run
+            match old_hash {
+                Some(h) => p.disk_hash.insert(path.clone(), h),
+                None => p.disk_hash.remove(&path),
+            };
+            return p.deferred.note(path);
         }
         log(&format!("{} changed on disk", path.display()));
         p.auto_reruns = 0;
@@ -980,6 +1171,23 @@ impl Server {
             (DiskChange::Bib, Some(d)) => self.rerun_if_stale(&d, true),
             (_, Some(d)) => p.engine.cold(Some(&d.dir)),
         }
+    }
+
+    /// A file that could not be read: recompiles if it is an input that no longer exists.
+    fn on_removed(&mut self, path: PathBuf) {
+        let Some(p) = &mut self.project else { return };
+        if path.exists() || self.docs.contains_key(&path) || !p.disk_text.contains_key(&path) {
+            return;
+        }
+        if p.busy() {
+            // TeX's own tools may write and delete files during a run
+            return p.deferred.note(path);
+        }
+        p.disk_text.remove(&path);
+        p.disk_hash.remove(&path);
+        log(&format!("{} was removed", path.display()));
+        p.auto_reruns = 0;
+        p.engine.edit(&path, 1);
     }
 
     fn on_lsp(&mut self, msg: Value) {
@@ -1033,6 +1241,11 @@ impl Server {
                 let Some(p) = &mut self.project else { return };
                 let disk = std::fs::read_to_string(&file).unwrap_or_default();
                 p.engine.drop_shadow(&file);
+                // TeX reads the disk from here on: later changes there count against this
+                if let Some(seen) = p.disk_text.get_mut(&file) {
+                    seen.clone_from(&disk);
+                    p.disk_hash.insert(file.clone(), content_hash(disk.as_bytes()));
+                }
                 if disk != text {
                     p.engine.edit(&file, first_diff_line(&text, &disk) + 1);
                 }
@@ -1055,7 +1268,18 @@ impl Server {
                             log.map_or(Value::Null, |l| l.display().to_string().into())
                         })
                     }
-                    Some("ltxp.previewUrl") => result = self.project.as_ref().map_or(Value::Null, |p| p.url.clone().into()),
+                    // with a document URI: `{ "url", "main" }`, or `{ "otherMain" }` if it is of
+                    // another paper
+                    Some("ltxp.previewUrl") => result = self.project.as_ref().map_or(Value::Null, |p| {
+                        let file = params["arguments"][0].as_str().map(uri2path);
+                        match file.and_then(|f| self.other_main(p, &f)) {
+                            Some(main) => json!({ "otherMain": main }),
+                            None if params["arguments"][0].is_string() => {
+                                json!({ "url": p.url, "main": p.main_tex })
+                            }
+                            None => p.url.clone().into(),
+                        }
+                    }),
                     _ => {}
                 }
                 self.send(json!({ "id": id, "result": result }));
@@ -1066,6 +1290,16 @@ impl Server {
             _ if !id.is_null() => self.send(json!({ "id": id, "error": { "code": -32601, "message": format!("unsupported: {method}") } })),
             _ => {}
         }
+    }
+
+    /// The main file of `file` if `p` does not preview it: it is not part of `p`'s project and
+    /// has another main file.
+    fn other_main(&self, p: &Project, file: &Path) -> Option<PathBuf> {
+        if file == p.main_tex || p.engine.reads(file) || p.disk_text.contains_key(file) {
+            return None;
+        }
+        let text = read_text(&self.docs, file)?;
+        find_main(file, &text).filter(|main| *main != p.main_tex)
     }
 
     /// Kills all TeX processes and removes scratch files.
@@ -1081,6 +1315,12 @@ impl Server {
         }
         std::process::exit(0);
     }
+}
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 /// Files whose change on disk recompiles: watched extensions, not editor backups.
@@ -1336,7 +1576,14 @@ fn uri2path(uri: &str) -> PathBuf {
     let p = PathBuf::from(std::ffi::OsString::from(
         String::from_utf8_lossy(&out).into_owned(),
     ));
-    std::fs::canonicalize(&p).unwrap_or(p)
+    std::fs::canonicalize(&p).unwrap_or_else(|_| {
+        // not saved yet: name it by its folder, so that it keeps this name once saved
+        let folder = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+        folder
+            .zip(p.file_name())
+            .map(|(d, name)| d.join(name))
+            .unwrap_or(p)
+    })
 }
 
 fn path2uri(p: &Path) -> String {

@@ -182,6 +182,19 @@ impl<F: Eq + Hash + Clone> Scheduler<F> {
         self.snaps.iter().map(|(_, s)| s.pid).collect()
     }
 
+    /// Pids running the current generation.
+    pub fn running(&self) -> &[Pid] {
+        &self.running
+    }
+
+    /// The process `pid` is gone. Returns whether it was running a generation that now never
+    /// finishes: nothing is compiling then.
+    pub fn on_dead(&mut self, pid: Pid) -> bool {
+        let n = self.running.len();
+        self.running.retain(|&p| p != pid);
+        self.running.len() < n
+    }
+
     /// Whether TeX reads `file`, per the snapshots.
     pub fn reads(&self, file: &F) -> bool {
         self.snaps
