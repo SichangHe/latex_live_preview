@@ -2,7 +2,7 @@
  * Usage: node test/regressions.mjs [CASE...]; needs `pdftotext` and `nvim`; `LTXP_BIN` overrides
  * the binary.
  * Prints only failures and one summary line. */
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -645,6 +645,45 @@ function alive(pid) {
     return false;
   }
 }
+
+/** `ltxp FILE` previews the paper that FILE belongs to, like the editors. */
+CASES.commandLineMain = async () => {
+  const files = { "main.tex": tex("mainword\n\n\\input{sections/intro}"), "sections/intro.tex": "\\section{alphaword}\n" };
+  const part = new Preview(files, { disk: "sections/intro.tex" });
+  await part.shows("the whole paper", (t) => t.includes("mainword") && t.includes("alphaword"));
+  part.write("sections/intro.tex", "\\section{bravoword}\n");
+  await part.shows(null, "bravoword");
+  const named = new Preview({ ...files, "a/b.tex": "% !TEX root = ../main.tex\nunused\n" }, { disk: "a/b.tex" });
+  await named.shows("the named main file", "mainword");
+  // its class comes from a file it reads, and another paper mentions its name
+  const own = new Preview({
+    "main.tex": "\\input pre\n\\begin{document}\nownword\n\\end{document}\n",
+    "pre.tex": "\\documentclass{article}\n",
+    "other.tex": tex("the main result"),
+  }, { disk: "main.tex" });
+  await own.shows(null, "ownword");
+};
+
+/** What cannot be previewed ends `ltxp FILE` with an error status and a reason. */
+CASES.commandLineErrors = async () => {
+  const folder = new Folder({ "main.tex": tex("alphaword"), "lost.tex": "% !TEX root = gone.tex\n" });
+  const taken = net.createServer();
+  await new Promise((r) => taken.listen(0, "127.0.0.1", r));
+  try {
+    for (const [file, why, env] of [
+      ["nope.tex", "no such file: nope.tex", {}],
+      [".git", "no such file: .git", {}],
+      ["lost.tex", "gone.tex, the main file that lost.tex names", {}],
+      ["main.tex", "cannot listen on port", { LTXP_PORT: String(taken.address().port) }],
+    ]) {
+      const r = spawnSync(BIN, [file], { cwd: folder.dir, env: { ...process.env, ...env }, timeout: 10_000, encoding: "utf8" });
+      if (r.status !== 1 || !r.stderr.includes(why)) throw new Error(`ltxp ${file}: status ${r.status}, ${r.stderr}`);
+    }
+  } finally {
+    taken.close();
+    folder.stop();
+  }
+};
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
