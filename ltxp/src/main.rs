@@ -704,13 +704,18 @@ impl Server {
     /// Removes run dirs the viewer no longer needs.
     fn gc_runs(&mut self) {
         let Some(p) = &self.project else { return };
-        // large files that runs share (see `ltxpfork`) and no run dir links to any more
+        // large files that runs share (see `ltxpfork`) and no run dir links to any more; a new one
+        // is not linked yet
         for e in std::fs::read_dir(p.run_dir.join("store"))
             .into_iter()
             .flatten()
             .flatten()
         {
-            if e.metadata().is_ok_and(|m| m.nlink() == 1) {
+            let unused = e.metadata().is_ok_and(|m| {
+                let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+                m.nlink() == 1 && age.is_some_and(|age| age > GC_INTERVAL)
+            });
+            if unused {
                 let _ = std::fs::remove_file(e.path());
             }
         }
