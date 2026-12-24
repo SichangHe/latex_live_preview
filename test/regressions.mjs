@@ -358,6 +358,25 @@ require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })`,
   }
 };
 
+/** `\\include`d chapters in sub-folders compile, with their references and citations. */
+CASES.includeSubfolder = async () => {
+  const main = tex("See section~\\ref{sec:two}.\n\\include{chapters/one}\n\\include{chapters/deep/two}\n\\bibliographystyle{plain}\n\\bibliography{refs}");
+  const p = new Preview({
+    "main.tex": main,
+    "chapters/one.tex": "\\section{One}\nalphaword \\cite{knuth}.\n",
+    // slow enough for a snapshot between the paragraphs, with the chapter's `.aux` open
+    "chapters/deep/two.tex": "\\section{Two}\\label{sec:two}\n\\directlua{local t = os.clock() while os.clock() - t < 0.1 do end}echoword\n\ncharlieword\n",
+    "refs.bib": "@book{knuth, author={Donald Knuth}, title={Citedtitle}, year={1984}, publisher={AW}}\n",
+  });
+  p.open("main.tex");
+  const complete = (word) => (t) => t.includes(word) && t.includes("See section 2.") && t.includes("[1]") && t.includes("Citedtitle");
+  await p.shows("the chapters, reference and citation", complete("charlieword"));
+  p.open("chapters/deep/two.tex");
+  await p.settled();
+  p.editLine("chapters/deep/two.tex", 3, "charlieword", "deltaword");
+  await p.shows("the edit, reference and citation", complete("deltaword"));
+};
+
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {

@@ -46,21 +46,33 @@ pub struct Engine {
     new_inputs: Vec<PathBuf>,
 }
 
-/// Hash of the aux files (`.aux`, `.bbl`, `.toc`, ...) in `dir`.
+/// The aux files (`.aux`, `.bbl`, `.toc`, ...) under `dir`, as sorted relative paths: `\include`
+/// writes them into sub-folders.
+fn seed_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for e in fs::read_dir(dir.join(&folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let file = folder.join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(file);
+            } else if !NOT_SEED.iter().any(|s| file.as_os_str() == *s) {
+                files.push(file);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Hash of the aux files in `dir`.
 pub fn seed_sig(dir: &Path) -> u64 {
-    let mut names: Vec<_> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name())
-        .collect();
-    names.sort();
     let mut h = DefaultHasher::new();
-    for n in names.iter().filter(|n| {
-        !NOT_SEED
-            .iter()
-            .any(|s| n.as_encoded_bytes() == s.as_bytes())
-    }) {
+    for n in seed_files(dir) {
         n.hash(&mut h);
         fs::read(dir.join(n)).unwrap_or_default().hash(&mut h);
     }
@@ -195,18 +207,13 @@ impl Engine {
         if let Err(e) = fs::create_dir(&dir) {
             return crate::log(&format!("gen {generation}: {e}"));
         }
-        for e in seed_dir
-            .and_then(|d| fs::read_dir(d).ok())
+        for (seed, file) in seed_dir
             .into_iter()
-            .flatten()
-            .flatten()
+            .flat_map(|d| seed_files(d).into_iter().map(move |f| (d, f)))
         {
-            if !NOT_SEED
-                .iter()
-                .any(|s| e.file_name().as_encoded_bytes() == s.as_bytes())
-            {
-                let _ = fs::copy(e.path(), dir.join(e.file_name()));
-            }
+            let to = dir.join(&file);
+            let _ = to.parent().map(fs::create_dir_all);
+            let _ = fs::copy(seed.join(file), to);
         }
         let project = self.main_tex.parent().unwrap_or(Path::new("/"));
         // Inputs: aux files in the output dir first, then the project, then the usual paths.

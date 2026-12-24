@@ -1,8 +1,10 @@
 //! Lua 5.3 module for LuaTeX: fork-based snapshots of a running TeX process; see
 //! `docs/engine.md`. The few Lua C API functions used are resolved against LuaTeX's own Lua
 //! when the library is loaded.
+use std::ffi::OsStr;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 #[allow(non_camel_case_types)]
 type lua_State = std::ffi::c_void;
@@ -25,7 +27,8 @@ const MAX_FD: c_int = 256;
 /// A writable output file open at the last recording fork.
 struct Output {
     fd: c_int,
-    /// base name; TeX writes its outputs into its working directory
+    /// path in the working directory, where TeX writes its outputs (`chapters/x.aux` for
+    /// `\include`); base name of a file outside it
     name: CString,
     /// bytes written before the fork
     len: libc::off_t,
@@ -63,6 +66,7 @@ fn fd_path(fd: c_int) -> Option<CString> {
 /// Writable regular-file fds with names, offsets and read handles.
 unsafe fn record_outputs() -> Vec<Output> {
     let mut out = Vec::new();
+    let cwd = std::env::current_dir().unwrap_or_default();
     for fd in 3..MAX_FD {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFREG {
@@ -72,9 +76,10 @@ unsafe fn record_outputs() -> Vec<Output> {
             continue;
         }
         let Some(path) = fd_path(fd) else { continue };
-        let bytes = path.as_bytes();
-        let base = &bytes[bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1)..];
-        let Ok(name) = CString::new(base) else {
+        let full = Path::new(OsStr::from_bytes(path.as_bytes()));
+        let within = full.strip_prefix(&cwd).ok();
+        let base = within.or_else(|| full.file_name().map(Path::new));
+        let Some(Ok(name)) = base.map(|b| CString::new(b.as_os_str().as_bytes())) else {
             continue;
         };
         let read_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
@@ -148,6 +153,8 @@ unsafe extern "C" fn l_detach(l: *mut lua_State) -> c_int {
             return 1;
         }
         for o in (*std::ptr::addr_of!(RECORDED)).iter() {
+            let parent = Path::new(OsStr::from_bytes(o.name.to_bytes())).parent();
+            let _ = parent.map(std::fs::create_dir_all);
             let dst = libc::open(
                 o.name.as_ptr(),
                 libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
@@ -200,7 +207,7 @@ unsafe extern "C" fn l_exit(l: *mut lua_State) -> c_int {
 /// `realpath(path)`: `path` without `..` and symlinks, or nil if there is no such file.
 unsafe extern "C" fn l_realpath(l: *mut lua_State) -> c_int {
     unsafe {
-        let path = std::ffi::OsStr::from_bytes(arg_str(l, 1).to_bytes());
+        let path = OsStr::from_bytes(arg_str(l, 1).to_bytes());
         match std::fs::canonicalize(path) {
             Ok(p) => push_str(l, p.as_os_str().as_bytes()),
             Err(_) => lua_pushnil(l),

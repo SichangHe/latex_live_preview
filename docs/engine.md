@@ -66,6 +66,8 @@ output isolation
     outputs never collide
     - cold gens start there; `TEXINPUTS` puts the output dir, then
         the project, first
+    - `\include{chapters/x}` writes `chapters/x.aux`: `find_write_file`
+        makes the sub-folders, and seeding, seed hashes and detach keep them
 - detach: chdir into a new dir; copy every writable file's prefix (up to
     the offset recorded at fork, through a read handle opened before the fork)
     into it and dup it over the old fd

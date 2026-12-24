@@ -78,6 +78,19 @@ luatexbase.add_to_callback("find_image_file", function(name)
   return resolve(name, "graphic/figure") or name
 end, "ltxp.find_image_file")
 
+--- `\openout chapters/x.aux`, as `\include` does, needs the folder in this process's output dir.
+luatexbase.add_to_callback("find_write_file", function(_, name)
+  if name:sub(1, 1) ~= "/" then
+    local dir = ""
+    for part in name:gmatch("([^/]*)/") do
+      dir = dir .. part
+      if part ~= ".." then lfs.mkdir(dir) end
+      dir = dir .. "/"
+    end
+  end
+  return name
+end, "ltxp.find_write_file")
+
 --- Serves every input file from memory so a resumed snapshot can swap in new content
 --- while keeping its line position.
 luatexbase.add_to_callback("open_read_file", function(name)
