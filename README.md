@@ -46,7 +46,7 @@ Viewer keys: `+`, `-` and `0` zoom.
 
 ## Limits
 
-- VS Code and Emacs preview one paper at a time per window or project; opening the preview in a file of another paper asks whether to switch. Neovim previews several.
+- VS Code and Emacs preview one paper at a time per window or project; opening the preview in a file of another paper asks whether to switch (v0.0.13 and older show the first paper without asking). Neovim previews several.
 - LuaLaTeX only. Templates that use pdfTeX-only primitives show the same errors as running `lualatex` on them yourself.
 - `--shell-escape` is always on, so only open documents you trust.
 - Clicks inside math land at the start of the source line.
