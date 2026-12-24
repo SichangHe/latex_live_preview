@@ -444,6 +444,21 @@ CASES.largeOutputFile = async () => {
   if (n_processes < 8 || memory > 12 * SIZE) throw new Error(`${n_processes} processes take ${memory / MIB} MiB`);
 };
 
+/** A large file of the output folder can be rewritten with `io.output` in a resumed run. */
+CASES.largeOutputRewritten = async () => {
+  const MIB = 1 << 20;
+  const write = (open, size) => `\\directlua{local f = assert(${open}) f:write(string.rep("x", ${size})) f:close()}`;
+  const readBack = `\\directlua{tex.sprint("size" .. lfs.attributes("big.dat", "size"))}`;
+  const paragraphs = Array.from({ length: 12 }, (_, i) => `\\directlua{local t = os.clock() while os.clock() - t < 0.07 do end}paragraph ${i}.`);
+  const p = new Preview({ "main.tex": tex(`${write('io.open("big.dat", "w")', 5 * MIB)}\n\n${paragraphs.join("\n\n")}\n\n\\directlua{if not pcall(io.output, "big.dat") then ${mark("denied")} end}${write('io.open("big.dat", "w")', 6 * MIB)}${readBack}`) });
+  p.open("main.tex");
+  await p.shows(null, `size${6 * MIB}`);
+  await p.settled();
+  p.editLine("main.tex", 2 + 2 + 2 * (paragraphs.length - 1), paragraphs.at(-1), "changedword.");
+  await p.shows(null, (t) => t.includes("changedword") && t.includes(`size${6 * MIB}`));
+  if (fs.existsSync(p.path(".denied"))) throw new Error("io.output could not open the file");
+};
+
 /** `\\include`d chapters in sub-folders compile, with their references and citations. */
 CASES.includeSubfolder = async () => {
   const main = tex("See section~\\ref{sec:two}.\n\\include{chapters/one}\n\\include{chapters/deep/two}\n\\bibliographystyle{plain}\n\\bibliography{refs}");
