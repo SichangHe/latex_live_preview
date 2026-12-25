@@ -325,6 +325,15 @@ CASES.deadProcess = async () => {
   await p.shows(null, "lastdata");
 };
 
+/** Why LaTeX cannot start reaches the editor and the preview. */
+CASES.cannotStart = async () => {
+  const p = new Preview({ "main.tex": tex("alphaword") }, { env: { LC_ALL: "xx_YY.UTF-8" } });
+  p.open("main.tex");
+  const why = "check the 'locale' settings";
+  await until("the reason in the editor", () => p.messages.find((m) => m.method === "window/showMessage" && m.params.message.includes(why)));
+  await until("the reason in the preview", () => p.viewer.errors?.messages.some((m) => m.includes(why)));
+};
+
 /** Errors in files with long paths reach the editor and the preview. */
 CASES.longPathError = async () => {
   const chapter = "a-folder-with-a-rather-long-name/and-a-chapter-with-a-long-name-too.tex";
@@ -726,6 +735,12 @@ CASES.commandLineErrors = async () => {
   }
 };
 
+for (const tool of ["pdftotext", "nvim"]) {
+  if (spawnSync(tool, ["-v"]).error) {
+    console.log(`cannot run the tests: ${tool} not found`);
+    process.exit(1);
+  }
+}
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
 let n_failed = 0;
 for (const name of names) {
