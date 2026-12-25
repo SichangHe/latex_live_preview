@@ -99,6 +99,9 @@ server-side engine
 - a compiling process that dies (crash, out of memory) is found by
     polling its PID each second, reported, and nothing counts as
     compiling any more
+    - the report quotes the last line on its stderr, e.g.
+        a locale that the machine lacks; only for a cold gen, since
+        its forks share that stderr
     - parked snapshots auto-reap their clones (`SA_NOCLDWAIT`), or
         a dead one would linger as a zombie and look alive
 - cold gens keep existing snapshots until their own replace them page by page

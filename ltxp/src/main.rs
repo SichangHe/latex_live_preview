@@ -828,7 +828,14 @@ impl Server {
             return;
         }
         p.ending = None;
-        let msg = "LaTeX stopped unexpectedly (crashed or was killed); edit to compile again";
+        let msg = match p.engine.last_words(pid) {
+            Some(said) => {
+                format!("LaTeX stopped unexpectedly, saying: {said} (edit to compile again)")
+            }
+            None => {
+                "LaTeX stopped unexpectedly (crashed or was killed); edit to compile again".into()
+            }
+        };
         p.errors = json!({ "type": "errors", "messages": [msg], "noPdf": p.done.is_none() });
         p.broadcast(&p.errors.clone());
         self.show_message(1, &format!("ltxp: {msg}"));

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,6 +41,8 @@ pub struct Engine {
     sched: Scheduler<PathBuf>,
     /// process groups of cold gens; every snapshot, clone and finisher is inside one
     groups: Vec<i32>,
+    /// the process of the latest cold gen, and what it printed to stderr
+    last_cold: Option<(i32, fs::File)>,
     /// canonical path of each raw path TeX reported
     canonical: HashMap<String, PathBuf>,
     new_inputs: Vec<PathBuf>,
@@ -119,6 +121,7 @@ impl Engine {
             tx,
             sched: Scheduler::new(max_snaps),
             groups: vec![],
+            last_cold: None,
             canonical: HashMap::new(),
             new_inputs: vec![],
         })
@@ -149,6 +152,33 @@ impl Engine {
     /// See `Scheduler::on_dead`.
     pub fn on_dead(&mut self, pid: i32) -> bool {
         self.sched.on_dead(pid)
+    }
+
+    /// A file without a name: with one, the document could put a link to a private file there.
+    fn nameless_file(&self) -> std::io::Result<fs::File> {
+        let path = self.run_dir.join("stderr");
+        let _ = fs::remove_file(&path);
+        let mut options = fs::OpenOptions::new();
+        let f = options
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(&path)?;
+        fs::remove_file(path)?;
+        Ok(f)
+    }
+
+    /// The last line that the dead process `pid` printed outside its log, e.g. why it cannot
+    /// start; nothing if it was forked from another, whose lines are mixed with its own.
+    pub fn last_words(&self, pid: i32) -> Option<String> {
+        let (_, f) = self.last_cold.as_ref().filter(|(p, _)| *p == pid)?;
+        // only the end: the document can print without end
+        let mut said = [0; 2000];
+        let start = f.metadata().ok()?.len().saturating_sub(said.len() as u64);
+        let n = f.read_at(&mut said, start).ok()?;
+        let said = String::from_utf8_lossy(&said[..n]);
+        let line = said.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+        Some(line.chars().take(300).collect())
     }
 
     /// A generation is compiling.
@@ -230,6 +260,8 @@ impl Engine {
             project.display(),
             std::env::var("TEXINPUTS").unwrap_or_default()
         );
+        let said = self.nameless_file().ok();
+        let stderr = said.as_ref().and_then(|f| f.try_clone().ok());
         let spawned = Command::new("lualatex")
             .args([
                 "--shell-escape",
@@ -253,13 +285,14 @@ impl Engine {
             .env("LTXP_GEN", generation.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr.map_or_else(Stdio::null, Stdio::from))
             .process_group(0)
             .spawn();
         match spawned {
             Ok(child) => {
                 let pid = child.id() as i32;
                 self.groups.push(pid);
+                self.last_cold = said.map(|f| (pid, f));
                 std::thread::spawn(move || drop(child.wait_with_output()));
                 crate::log(&format!("gen {generation}: cold start"));
                 let a = self.sched.started(generation, pid);
