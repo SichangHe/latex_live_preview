@@ -171,7 +171,7 @@ for editor in $editors; do
         plugin="$HOME/.local/share/ltxp/emacs"
         mkdir -p "$plugin"
         mv -f "$work/pkg/emacs/ltxp.el" "$plugin/ltxp.el"
-        printf '(setq ltxp-command (list %s))\n(load "%s/ltxp.el")\n(ltxp-setup)\n' \
+        printf ';; -*- lexical-binding: t -*-\n(setq ltxp-command (list %s))\n(load "%s/ltxp.el")\n(ltxp-setup)\n' \
             "$(el_path "$dir/ltxp")" "$(escape "$(tilde "$plugin")")" >"$plugin/setup.el"
         init="$HOME/.emacs.d/init.el"
         if [ ! -e "$HOME/.emacs" ] && [ ! -e "$HOME/.emacs.d" ] && [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/emacs" ]; then
@@ -183,6 +183,8 @@ for editor in $editors; do
         fi
         mkdir -p "$(dirname "$init")"
         loader="(load \"$(escape "$(tilde "$plugin")")/setup.el\")"
+        # Emacs 31 warns about a file without this line.
+        [ -e "$init" ] || echo ';; -*- lexical-binding: t -*-' >"$init"
         grep -Fqx "$loader" "$init" 2>/dev/null || printf '\n%s\n' "$loader" >>"$init"
         record line "$init" "$loader"
         echo "Installed the Emacs plugin (needs Emacs 29+) and added its loader to $(tilde "$init")."
