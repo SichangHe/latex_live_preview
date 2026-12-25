@@ -126,21 +126,33 @@ function referenceText() {
   return pdfText(path.join(ref, mainName.replace(/\.tex$/, ".pdf")));
 }
 
-function compare(label) {
-  return settledText().then((got) => {
-    const want = referenceText();
-    if (got.length !== want.length) return fail(`${label}: ${got.length} pages, reference ${want.length}`);
-    const i = got.findIndex((p, k) => p.t !== want[k].t);
-    if (i < 0) {
-      const k = got.findIndex((p, k) => p.px !== want[k].px);
-      if (k >= 0) fail(`${label}: page ${k + 1} text equal but rendering differs`);
-      return;
-    }
-    const gl = got[i].t.split("\n");
-    const wl = want[i].t.split("\n");
-    const j = gl.findIndex((l, k) => l !== wl[k]);
-    fail(`${label}: page ${i + 1} word ${j + 1} differs:\n  got  ${JSON.stringify(gl[j])}\n  want ${JSON.stringify(wl[j])}`);
-  });
+/** What differs between `got` and `want`, both from `pdfText`, or null. */
+function difference(got, want) {
+  if (got.length !== want.length) return `${got.length} pages, reference ${want.length}`;
+  const i = got.findIndex((p, k) => p.t !== want[k].t);
+  if (i < 0) {
+    const k = got.findIndex((p, k) => p.px !== want[k].px);
+    return k < 0 ? null : `page ${k + 1} text equal but rendering differs`;
+  }
+  const gl = got[i].t.split("\n");
+  const wl = want[i].t.split("\n");
+  const j = gl.findIndex((l, k) => l !== wl[k]);
+  return `page ${i + 1} word ${j + 1} differs:\n  got  ${JSON.stringify(gl[j])}\n  want ${JSON.stringify(wl[j])}`;
+}
+
+async function compare(label) {
+  let got = await settledText();
+  const want = referenceText();
+  let found = difference(got, want);
+  // A busy machine can stay quiet for longer than `SETTLE_MS` between two runs of TeX, so a
+  // difference counts only if no newer PDF comes.
+  while (found) {
+    const end = Date.now() + SETTLE_MS;
+    while (latestDone.gen <= usedGen && Date.now() < end) await sleep(200);
+    if (latestDone.gen <= usedGen) return fail(`${label}: ${found}`);
+    got = await settledText();
+    found = difference(got, want);
+  }
 }
 
 let version = 1;
