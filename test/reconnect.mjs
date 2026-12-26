@@ -11,7 +11,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-reconnect-"));
 const file = path.join(dir, "main.tex");
 const write = (word) => fs.writeFileSync(file, `\\documentclass{article}
 \\begin{document}
-firstpage\\newpage ${word}
+${"earlierpage\\newpage ".repeat(6)}${word}
 \\end{document}
 `);
 let server;
@@ -36,9 +36,17 @@ try {
   for (const name of ["open", "xdg-open"]) fs.writeFileSync(path.join(dir, name), "#!/bin/sh\n", { mode: 0o755 });
   write("originalword");
   const url = await start("0");
-  const page = await browser.newPage({ viewport: { width: 800, height: 1200 } });
-  const shows = (word) => page.locator('[data-page="2"] .textLayer').filter({ hasText: word }).waitFor({ timeout: 20000 });
+  const page = await browser.newPage({ viewport: { width: 800, height: 800 } });
+  const last = page.locator('.page[data-page="7"]');
+  const shows = (word) => page.waitForFunction((word) => {
+    const span = [...document.querySelectorAll('[data-page="7"] .textLayer span')].find(s => s.textContent.includes(word));
+    const r = span?.getBoundingClientRect();
+    return r && r.top >= 0 && r.bottom < innerHeight;
+  }, word, { timeout: 20000 });
   await page.goto(url);
+  await last.waitFor();
+  await page.keyboard.press("=");
+  await last.evaluate(el => el.scrollIntoView());
   await shows("originalword");
   write("editedword");
   await shows("editedword");
@@ -49,7 +57,8 @@ try {
   write("restartedword");
   await start(new URL(url).port);
   await shows("restartedword");
-  console.log("reconnected on page 2");
+  if ((await last.boundingBox()).width < 800) throw new Error("lost zoom");
+  console.log("reconnected on page 7");
 } finally {
   if (server && server.exitCode === null && server.signalCode === null) {
     const exit = once(server, "exit");

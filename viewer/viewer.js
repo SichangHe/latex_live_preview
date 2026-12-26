@@ -20,7 +20,7 @@ const docs = {};
 const pages = [null];
 let defaultSize = { w: 612, h: 792 };
 /** `+`/`-` scale pages relative to fitting the window width; `0` resets. */
-let userZoom = 1;
+let userZoom = history.state?.userZoom ?? 1;
 const zoom = () => userZoom * Math.min(2, (innerWidth - 24) / defaultSize.w);
 
 /** Which loaded PDF shows page `i`. */
@@ -114,6 +114,10 @@ async function load(msg) {
   }
   const first = pages.length <= 1;
   layout();
+  if (history.state?.position && (msg.kind === "done" || pages[history.state.position.page])) {
+    goTo(history.state.position);
+    history.replaceState(null, "");
+  }
   if (first && lastReveal) reveal(lastReveal);
   await renderVisible();
   old?.doc.destroy();
@@ -394,7 +398,10 @@ function connect() {
   es.onmessage = onMessage;
   es.onopen = () => {
     // A restarted server reuses generation numbers and PDF URLs.
-    if (connectedOnce) return location.reload();
+    if (connectedOnce) {
+      history.replaceState({ userZoom, position: here() }, "");
+      return location.reload();
+    }
     connectedOnce = true;
     statusEl.textContent = "connected";
   };
