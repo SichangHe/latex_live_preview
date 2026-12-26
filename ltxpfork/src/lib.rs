@@ -280,7 +280,8 @@ unsafe extern "C" fn l_detach(l: *mut lua_State) -> c_int {
 }
 
 /// The server alone reads the event FIFO. If even its cleanup helpers die,
-/// parked snapshots still see the reader disappear and exit.
+/// parked snapshots still see the reader disappear and exit; not on macOS, whose `poll` does not
+/// report it.
 fn wait_for_command(fd: c_int, child: &mut c_int) -> std::io::Result<bool> {
     let Some(dir) = std::env::var_os("LTXP_RUN").map(PathBuf::from) else {
         return Ok(true);
