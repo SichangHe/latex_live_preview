@@ -21,7 +21,7 @@ const emacs = spawn("docker", [
   "run", "--rm", "--name", name, "--network", "host", "-v", "/:/host", "-v", `${work}:${work}`, "-v", `${plugin}:${plugin}:ro`, "-v", `${import.meta.dirname}:/drive:ro`,
   "-e", `LTXP_PORT=${PORT}`, "-e", `LTXP_TEST_DIR=${work}`, "-e", `LTXP_PLUGIN=${plugin}/ltxp.el`,
   "-e", `LTXP_TEST_CMD=chroot --userspec=${uid} /host env PATH=${process.env.PATH} HOME=${os.homedir()} ${ROOT}/target/release/ltxp`,
-  "silex/emacs:30", "emacs", "--batch", "-l", "/drive/drive.el",
+  `silex/emacs:${process.env.EMACS_VERSION ?? "30"}`, "emacs", "--batch", "-l", "/drive/drive.el",
 ], { stdio: ["ignore", "ignore", fs.openSync(path.join(work, "emacs.err"), "w")] });
 const fail = (m) => {
   console.log(`FAIL emacs: ${m}; kept ${work}`);
