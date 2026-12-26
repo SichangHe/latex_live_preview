@@ -19,9 +19,12 @@ This installs `ltxp` into `~/.local/bin`. In a terminal, the installer then asks
 
 To remove everything the installer set up (the binary, plugin files, the lazy.nvim spec, the Emacs loader line and the VS Code extension), run `ltxp uninstall`. It lists what it will remove and asks first; `--yes` skips the question.
 
-To build from source, which needs Rust and `curl`:
+To build from source, install Git, `curl` and current stable Rust with rustup, then run
 
 ```sh
+git clone https://github.com/SichangHe/latex_live_preview.git
+cd latex_live_preview
+rustup target add wasm32-unknown-unknown
 cargo build --release   # target/release/ltxp and the LuaTeX module libltxpfork.so/.dylib
 ```
 
