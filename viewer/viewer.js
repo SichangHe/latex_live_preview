@@ -112,13 +112,12 @@ async function load(msg) {
     const vp = (await doc.getPage(1)).getViewport({ scale: 1 });
     defaultSize = { w: vp.width, h: vp.height };
   }
-  const first = pages.length <= 1;
   layout();
   if (history.state?.position && (msg.kind === "done" || pages[history.state.position.page])) {
     goTo(history.state.position);
     history.replaceState(null, "");
   }
-  if (first && lastReveal) reveal(lastReveal);
+  if (markerPage === null && lastReveal) reveal(lastReveal);
   await renderVisible();
   old?.doc.destroy();
   statusEl.textContent = `gen ${msg.gen} ${msg.kind}`;
@@ -283,7 +282,7 @@ async function reveal(msg, scroll = true) {
   const atEnd = typeof end === "string" && before.length >= MIN_MATCH;
   const after = atEnd ? "" : msg.after;
   lastReveal = msg;
-  // before the first PDF has loaded, `load` replays this once pages exist
+  // The first partial PDF may not reach the cursor. Retry until its marker is placed.
   if (pages.length <= 1) return;
   const seq = ++revealSeq;
   const recs = records?.length ? records : [{ page, box }];
