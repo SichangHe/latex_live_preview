@@ -407,7 +407,7 @@ CASES.nvimSharedFolder = () => inNeovim(
     remote("setline(1, 'typedword')");
     remote('execute("doautocmd TextChanged")');
     await b.shows(null, "typedword");
-    const n_clients = remote("luaeval('#vim.lsp.get_clients({ name = \"ltxp\" })')");
+    const n_clients = remote("luaeval('#(vim.lsp.get_clients or vim.lsp.get_active_clients)({ name = \"ltxp\" })')");
     if (n_clients !== "2") throw new Error(`${n_clients} previews for 2 papers`);
   },
 );

@@ -12,22 +12,30 @@ local mains = {}
 
 local TEX_FT = { tex = true, plaintex = true, latex = true }
 
+local get_clients = vim.lsp.get_clients or vim.lsp.get_active_clients
+
+--- Neovim before 0.11 binds the client to each method already.
+local function call(client, method, ...)
+  if vim.fn.has("nvim-0.11") == 0 then return client[method](...) end
+  return client[method](client, ...)
+end
+
 local function client_for(buf)
-  return vim.lsp.get_clients({ bufnr = buf, name = "ltxp" })[1]
+  return get_clients({ bufnr = buf, name = "ltxp" })[1]
 end
 
 local function notify_cursor(buf)
   if not M.sync then return end
   local client = client_for(buf)
   if not client then return end
-  client:notify("ltxp/cursor", vim.lsp.util.make_position_params(0, client.offset_encoding))
+  call(client, "notify", "ltxp/cursor", vim.lsp.util.make_position_params(0, client.offset_encoding))
 end
 
 --- Whose paper `buf` is, as `client` sees it: calls `on_reply(err, reply)` with `{ url, main }`,
 --- or `{ otherMain }` if that paper is not the one `client` previews.
 local function ask(client, buf, on_reply)
   local args = { vim.uri_from_bufnr(buf) }
-  client:request("workspace/executeCommand", { command = "ltxp.previewUrl", arguments = args }, on_reply)
+  call(client, "request", "workspace/executeCommand", { command = "ltxp.previewUrl", arguments = args }, on_reply)
 end
 
 --- Moves `buf` to the client previewing `main`; returns it, or nil if none does.
@@ -74,7 +82,16 @@ local function open_preview(client, buf, start_at)
       if vim.api.nvim_buf_is_loaded(b) then rehome(b) end
     end
     local url = reply.url
-    local _, open_err = vim.ui.open(url)
+    local open_err
+    if vim.ui.open then
+      local _, err = vim.ui.open(url)
+      open_err = err
+    else
+      local cmd = vim.fn.has("mac") == 1 and "open" or "xdg-open"
+      if vim.fn.executable(cmd) == 0 or vim.fn.jobstart({ cmd, url }, { detach = true }) <= 0 then
+        open_err = "cannot run " .. cmd
+      end
+    end
     if open_err then
       vim.notify(("ltxp: cannot open a browser (%s); open %s yourself"):format(open_err, url), vim.log.levels.WARN)
     else
@@ -84,7 +101,7 @@ local function open_preview(client, buf, start_at)
 end
 
 local function track_cursor(buf)
-  local timer = assert(vim.uv.new_timer())
+  local timer = assert((vim.uv or vim.loop).new_timer())
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
     group = vim.api.nvim_create_augroup("ltxp_cursor_" .. buf, {}),
     buffer = buf,
@@ -185,17 +202,19 @@ function M.preview(buf)
     open_preview(running, buf, function(dir) start(buf, dir, true) end)
     return notify_cursor(buf)
   end
-  start(buf, vim.fs.root(buf, { ".git", ".latexmkrc" }) or vim.fs.dirname(vim.api.nvim_buf_get_name(buf)))
+  local dir = vim.fs.dirname(vim.api.nvim_buf_get_name(buf))
+  local marker = vim.fs.find({ ".git", ".latexmkrc" }, { path = dir, upward = true })[1]
+  start(buf, marker and vim.fs.dirname(marker) or dir)
 end
 
 --- Opens the LaTeX log of the latest finished compile in a split.
 function M.log()
-  local client = client_for(vim.api.nvim_get_current_buf()) or vim.lsp.get_clients({ name = "ltxp" })[1]
+  local client = client_for(vim.api.nvim_get_current_buf()) or get_clients({ name = "ltxp" })[1]
   if not client then
     vim.notify("ltxp: not running; run :LtxpPreview first", vim.log.levels.ERROR)
     return
   end
-  client:request("workspace/executeCommand", { command = "ltxp.logPath", arguments = {} }, function(err, path)
+  call(client, "request", "workspace/executeCommand", { command = "ltxp.logPath", arguments = {} }, function(err, path)
     if err or type(path) ~= "string" then
       vim.notify("ltxp: no log yet: no compile has finished", vim.log.levels.WARN)
       return
@@ -213,7 +232,7 @@ function M.set_sync(arg)
 end
 
 function M.stop()
-  for _, c in ipairs(vim.lsp.get_clients({ name = "ltxp" })) do c:stop() end
+  for _, c in ipairs(get_clients({ name = "ltxp" })) do call(c, "stop") end
   pcall(vim.api.nvim_del_augroup_by_name, "ltxp_attach")
 end
 
