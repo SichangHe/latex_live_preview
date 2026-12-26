@@ -639,6 +639,24 @@ CASES.editDuringBibtex = async () => {
   }
 };
 
+/** Stopping a preview while BibTeX runs must not leave it behind. */
+CASES.shutdownBibtex = async () => {
+  const bin = new Folder({});
+  bin.write("bibtex", `#!/bin/sh\necho $$ > '${bin.path("pid")}'\nexec sleep 60\n`);
+  fs.chmodSync(bin.path("bibtex"), 0o755);
+  let pid;
+  try {
+    const p = new Preview({ "main.tex": tex(cited), "refs.bib": bibEntry("Oldtitle") }, { env: { PATH: `${bin.dir}${path.delimiter}${process.env.PATH}` } });
+    p.open("main.tex");
+    pid = Number(await until("bibtex", () => fs.existsSync(bin.path("pid")) && fs.readFileSync(bin.path("pid"), "utf8").trim()));
+    await p.request("shutdown", null);
+    if (alive(pid)) throw new Error("BibTeX still running after shutdown");
+  } finally {
+    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+    bin.stop();
+  }
+};
+
 /** A bibtex that never exits is killed, and what waited for it still arrives. */
 CASES.hungBibtex = async () => {
   const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, "bibtex")).find((f) => fs.existsSync(f));

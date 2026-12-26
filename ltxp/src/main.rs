@@ -21,7 +21,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Like latexmk's default `$max_repeat`; reruns stop earlier once aux files are stable.
@@ -78,19 +78,20 @@ pub fn log(m: &str) {
     eprintln!("[ltxp] {m}");
 }
 
-/// Waits for `child`, killing it if it takes longer than `limit`.
-fn wait_or_kill(mut child: Child, limit: Duration) {
+/// Stops the bibliography tool on timeout or when its project closes.
+fn wait_or_kill(mut child: Child, limit: Duration, stop: Receiver<()>) {
     let start = Instant::now();
     while let Ok(None) = child.try_wait() {
         if start.elapsed() > limit {
             log(&format!(
                 "killing a bibtex/biber that runs for over {limit:?}"
             ));
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
+        } else if stop.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
     }
 }
 
@@ -259,7 +260,7 @@ struct Project {
     /// content hash of each watched file as last seen on disk
     disk_hash: HashMap<PathBuf, u64>,
     /// bibtex/biber is running: its run counts as compiling, and no second one starts
-    bib_running: bool,
+    bib_running: Option<(Sender<()>, std::thread::JoinHandle<()>)>,
     /// bibtex/biber must run again after the next compile: it was asked for while already
     /// running, or what it wrote came too late for the compile it was meant for
     bib_owed: bool,
@@ -285,7 +286,9 @@ impl Project {
 
     /// TeX or bibtex/biber is at work, or TeX only just stopped.
     fn busy(&self) -> bool {
-        self.engine.busy() || self.bib_running || self.ending == Some(self.engine.generation())
+        self.engine.busy()
+            || self.bib_running.is_some()
+            || self.ending == Some(self.engine.generation())
     }
 
     fn broadcast(&mut self, v: &Value) {
@@ -507,7 +510,7 @@ impl Server {
             auto_reruns: 0,
             diagnosed: HashSet::new(),
             disk_hash: HashMap::new(),
-            bib_running: false,
+            bib_running: None,
             bib_owed: false,
             ending: None,
             deferred: Deferred::default(),
@@ -551,7 +554,7 @@ impl Server {
     /// bibtex/biber finished its work for generation `generation` in `dir`.
     fn on_bib_done(&mut self, generation: u64, dir: &Path) {
         let Some(p) = &mut self.project else { return };
-        p.bib_running = false;
+        p.bib_running = None;
         if p.engine.generation() == generation {
             return p.engine.cold(Some(dir));
         }
@@ -722,10 +725,10 @@ impl Server {
                 p.auto_reruns += 1;
                 return p.engine.cold(Some(&pdf.dir));
             }
-            Rerun::BibThenCold if p.bib_running => return p.bib_owed = true,
+            Rerun::BibThenCold if p.bib_running.is_some() => return p.bib_owed = true,
             Rerun::BibThenCold => p.auto_reruns += 1,
         }
-        p.bib_running = true;
+        let (stop, stopped) = channel();
         let bib = if bib == Bib::Biber { "biber" } else { "bibtex" };
         let (tx, generation, dir, root) = (
             self.tx.clone(),
@@ -733,7 +736,7 @@ impl Server {
             pdf.dir.clone(),
             p.root.clone(),
         );
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             // The run dir holds files the document writes itself (`filecontents`).
             let inputs = format!("{}:{}:", dir.display(), root.display());
             // bibtex runs in the project dir like a normal build, so `\bibliography{../refs}`
@@ -752,10 +755,11 @@ impl Server {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if let Ok(child) = cmd.spawn() {
-                wait_or_kill(child, BIB_LIMIT);
+                wait_or_kill(child, BIB_LIMIT, stopped);
             }
             let _ = tx.send(Msg::BibDone(generation, dir));
         });
+        p.bib_running = Some((stop, worker));
     }
 
     /// Removes run dirs the viewer no longer needs.
@@ -1150,6 +1154,10 @@ impl Server {
     fn close_project(&mut self) {
         if let Some(mut p) = self.project.take() {
             p.engine.close();
+            if let Some((stop, worker)) = p.bib_running {
+                drop(stop);
+                let _ = worker.join();
+            }
             let _ = std::fs::remove_dir_all(&p.run_dir);
         }
     }
