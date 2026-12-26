@@ -381,12 +381,26 @@ addEventListener("resize", () => {
   layout();
   renderVisible();
 });
-const es = new EventSource("/events");
-es.onopen = () => (statusEl.textContent = "connected");
-es.onerror = () => (statusEl.textContent = "disconnected");
-es.onmessage = (e) => {
+function onMessage(e) {
   const msg = JSON.parse(e.data);
   if (msg.type === "pdf") load(msg);
   else if (msg.type === "reveal") reveal(msg);
   else if (msg.type === "errors") showErrors(msg);
-};
+}
+
+let connectedOnce = false;
+function connect() {
+  const es = new EventSource("/events");
+  es.onmessage = onMessage;
+  es.onopen = () => {
+    // A restarted server reuses generation numbers and PDF URLs.
+    if (connectedOnce) return location.reload();
+    connectedOnce = true;
+    statusEl.textContent = "connected";
+  };
+  es.onerror = () => {
+    statusEl.textContent = "disconnected";
+    if (es.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+  };
+}
+connect();

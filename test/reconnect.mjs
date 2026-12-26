@@ -1,0 +1,61 @@
+/** A tab left open across a server restart must display the new PDF on the same port. */
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { chromium } from "playwright-core";
+
+const browser = await chromium.launch({ executablePath: process.env.LTXP_CHROME });
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-reconnect-"));
+const file = path.join(dir, "main.tex");
+const write = (word) => fs.writeFileSync(file, `\\documentclass{article}
+\\begin{document}
+firstpage\\newpage ${word}
+\\end{document}
+`);
+let server;
+async function start(port) {
+  server = spawn(process.env.LTXP_BIN ?? path.resolve(import.meta.dirname, "../target/release/ltxp"), [file], {
+    env: { ...process.env, LTXP_PORT: port, PATH: `${dir}:${process.env.PATH}` },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let log = "";
+  for await (const chunk of server.stderr.iterator({ destroyOnReturn: false })) {
+    log += chunk;
+    const url = /viewer at (http:\/\/127\.0\.0\.1:\d+\/)/.exec(log)?.[1];
+    if (url) {
+      server.stderr.resume();
+      return url;
+    }
+  }
+  throw new Error(log);
+}
+
+try {
+  for (const name of ["open", "xdg-open"]) fs.writeFileSync(path.join(dir, name), "#!/bin/sh\n", { mode: 0o755 });
+  write("originalword");
+  const url = await start("0");
+  const page = await browser.newPage({ viewport: { width: 800, height: 1200 } });
+  const shows = (word) => page.locator('[data-page="2"] .textLayer').filter({ hasText: word }).waitFor({ timeout: 20000 });
+  await page.goto(url);
+  await shows("originalword");
+  write("editedword");
+  await shows("editedword");
+  const exit = once(server, "exit");
+  server.kill("SIGKILL");
+  await exit;
+  await page.locator("#status").filter({ hasText: "disconnected" }).waitFor();
+  write("restartedword");
+  await start(new URL(url).port);
+  await shows("restartedword");
+  console.log("reconnected on page 2");
+} finally {
+  if (server && server.exitCode === null && server.signalCode === null) {
+    const exit = once(server, "exit");
+    server.kill();
+    await exit;
+  }
+  await browser.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+}
