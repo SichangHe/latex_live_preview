@@ -32,6 +32,26 @@ pub struct Pdf {
     pub seed: u64,
 }
 
+#[test]
+fn guard_leads_its_own_group() -> std::io::Result<()> {
+    let (dir, lock) = crate::run_dir::create(&std::env::temp_dir())?;
+    let mut engine = Engine::new(
+        PathBuf::new(),
+        dir.clone(),
+        lock,
+        PathBuf::new(),
+        std::sync::mpsc::channel().0,
+    )?;
+    let guard = engine.guard.id() as i32;
+    let group = engine.process_group();
+    engine.close();
+    assert!(!dir.exists());
+    assert_eq!(guard, group);
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(engine.guard.wait()?.signal(), Some(libc::SIGKILL));
+    Ok(())
+}
+
 /// Runs TeX processes as `ltxp_core::sched::Scheduler` decides.
 pub struct Engine {
     main_tex: PathBuf,
@@ -40,8 +60,9 @@ pub struct Engine {
     tx: Sender<Msg>,
     sched: Scheduler<PathBuf>,
     /// Leads the process group shared by all TeX generations and their forks.
-    leader: Child,
     guard: Child,
+    cleanup: Child,
+    keep_run: Option<std::io::PipeWriter>,
     _lock: fs::File,
     /// the process of the latest cold gen, and what it printed to stderr
     last_cold: Option<(i32, fs::File)>,
@@ -117,28 +138,26 @@ impl Engine {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(400);
-        // A blocked reader keeps the same process group alive across cold starts.
-        // Its pipe is held by the guard, whose own stdin closes even on SIGKILL.
-        let mut leader = Command::new("cat")
+        // Group 0 always means the caller's own group, even after a delayed EOF.
+        // Cleanup waits for both the server and the group leader to close the pipe.
+        let (reader, writer) = std::io::pipe()?;
+        let guard = Command::new("sh")
+            .args(["-c", "read -r unused; kill -KILL 0", "ltxp-guard"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(writer.try_clone()?)
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
-        let guard = Command::new("sh")
+        let cleanup = Command::new("sh")
             .args([
                 "-c",
-                r#"read -r unused
-                   kill -KILL "-$1" || failed=1
-                   [ . -ef "$2" ] && rm -rf -- "$2" || exit 1
-                   exit "${failed:-0}""#,
-                "ltxp",
+                r#"read -r unused; [ . -ef "$1" ] && exec rm -rf -- "$1""#,
+                "ltxp-cleanup",
             ])
-            .arg(leader.id().to_string())
             .arg(&run_dir)
-            .stdin(Stdio::piped())
-            .stdout(leader.stdin.take().expect("piped stdin"))
             .current_dir(&run_dir)
+            .stdin(reader)
+            .stdout(Stdio::null())
             .stderr(lock.try_clone()?)
             .process_group(0)
             .spawn()?;
@@ -148,8 +167,9 @@ impl Engine {
             native,
             tx,
             sched: Scheduler::new(max_snaps),
-            leader,
             guard,
+            cleanup,
+            keep_run: Some(writer),
             _lock: lock,
             last_cold: None,
             canonical: HashMap::new(),
@@ -158,7 +178,7 @@ impl Engine {
     }
 
     fn process_group(&self) -> i32 {
-        self.leader.id() as i32
+        self.guard.id() as i32
     }
 
     /// Stop direct children even if both helpers die while a tool is starting.
@@ -455,10 +475,8 @@ impl Engine {
     /// Kills every process this engine started, directly or by forking.
     pub fn close(&mut self) {
         self.sched.close();
-        // wait closes the guard's stdin, triggering cleanup.
-        if !self.guard.wait().is_ok_and(|s| s.success()) {
-            kill(-self.process_group());
-        }
-        let _ = self.leader.wait();
+        let _ = self.guard.wait();
+        self.keep_run.take();
+        let _ = self.cleanup.wait();
     }
 }

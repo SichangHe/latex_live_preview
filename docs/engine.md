@@ -119,10 +119,11 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
     SyncTeX workers send it `Msg`s
 - shutdown, SIGTERM/SIGHUP/SIGINT and stdin EOF stop TeX and bibliography
     tools and remove the run dir before the server replies or exits
-    - a blocked `cat` leads their process group across cold starts
-    - a shell outside that group holds its pipe open and waits for EOF
-        from ltxp, then kills the group and removes the run dir even if
-        ltxp itself died by SIGKILL
+    - a shell leads their process group across cold starts. On EOF from
+        ltxp it signals its own group with `kill -KILL 0`, so no saved
+        group number can target a later process
+    - a second shell removes the run dir after both the server and the
+        group leader close their pipe, even if ltxp itself died by SIGKILL
     - parked snapshots also poll the event FIFO while waiting for commands
         - if the server and both helpers die, the only reader disappears
         - parked snapshots exit without touching the run dir
