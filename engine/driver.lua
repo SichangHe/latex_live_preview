@@ -173,15 +173,18 @@ end
 local function park()
   local fd = F.mkfifo(run_dir .. "/snap-" .. F.getpid())
   emit("snap", page, sub, F.getpid(), encode_max_read())
-  -- The server cannot wait for clones, so it polls their PIDs; a zombie would look alive.
-  F.autoreap(true)
+  local child = 0
   while true do
-    local cmd = F.readline(fd)
+    local cmd = F.readline(fd, child)
+    child = 0
     local new_gen = cmd:match("^go (%d+)$")
-    if not new_gen then F.exit(0) end
-    F.reap()
-    if F.fork(false) == 0 then
-      F.autoreap(false)
+    if new_gen then
+      child = F.fork(false)
+      if not child then F.exit(1) end
+    elseif cmd ~= "cancel" then
+      F.exit(0)
+    end
+    if new_gen and child == 0 then
       collectgarbage("stop")
       gen, start_page, last_finish_s = tonumber(new_gen), page, 0
       local dir = run_dir .. "/g" .. gen

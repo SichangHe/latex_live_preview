@@ -97,6 +97,8 @@ fn wait_or_kill(mut child: Child, limit: Duration, stop: Receiver<()>) {
 }
 
 fn main() {
+    // Children must stay waitable even if the invoking editor ignored SIGCHLD.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         Some("--version" | "-V") => return println!("ltxp {}", env!("CARGO_PKG_VERSION")),
@@ -815,7 +817,7 @@ impl Server {
     /// A process that just finished looks gone while its `done` event is still on the way, so
     /// ask again after a moment.
     fn check_alive(&mut self) {
-        let Some(p) = &self.project else { return };
+        let Some(p) = &mut self.project else { return };
         for pid in p.engine.gone() {
             let tx = self.tx.clone();
             std::thread::spawn(move || {

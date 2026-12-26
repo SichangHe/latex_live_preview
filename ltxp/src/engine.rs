@@ -33,6 +33,29 @@ pub struct Pdf {
 }
 
 #[test]
+fn late_cancel_after_reap_ignores_reused_number() -> std::io::Result<()> {
+    let (dir, lock) = crate::run_dir::create(&std::env::temp_dir())?;
+    let mut engine = Engine::new(
+        PathBuf::new(),
+        dir,
+        lock,
+        PathBuf::new(),
+        std::sync::mpsc::channel().0,
+    )?;
+    let mut old = Command::new("true").spawn()?;
+    old.wait()?;
+    // Model the old number having been assigned to an unrelated child.
+    let mut other = Command::new("cat").stdin(Stdio::piped()).spawn()?;
+    engine.act(vec![Action::Kill {
+        pid: other.id() as i32,
+    }]);
+    let status = other.wait()?;
+    engine.close();
+    assert!(status.success());
+    Ok(())
+}
+
+#[test]
 fn guard_leads_its_own_group() -> std::io::Result<()> {
     let (dir, lock) = crate::run_dir::create(&std::env::temp_dir())?;
     let mut engine = Engine::new(
@@ -64,6 +87,7 @@ pub struct Engine {
     cleanup: Child,
     keep_run: Option<std::io::PipeWriter>,
     _lock: fs::File,
+    active: Option<Worker>,
     /// the process of the latest cold gen, and what it printed to stderr
     last_cold: Option<(i32, fs::File)>,
     /// canonical path of each raw path TeX reported
@@ -104,8 +128,9 @@ pub fn seed_sig(dir: &Path) -> u64 {
     h.finish()
 }
 
-fn kill(pid: i32) {
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+enum Worker {
+    Cold(Child),
+    Clone { parent: i32, retired: bool },
 }
 
 impl Engine {
@@ -171,6 +196,7 @@ impl Engine {
             cleanup,
             keep_run: Some(writer),
             _lock: lock,
+            active: None,
             last_cold: None,
             canonical: HashMap::new(),
             new_inputs: vec![],
@@ -214,7 +240,17 @@ impl Engine {
     }
 
     /// The processes compiling now that no longer exist.
-    pub fn gone(&self) -> Vec<i32> {
+    pub fn gone(&mut self) -> Vec<i32> {
+        if let Some(Worker::Cold(child)) = &mut self.active {
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            return self
+                .sched
+                .running()
+                .iter()
+                .copied()
+                .filter(|_| exited)
+                .collect();
+        }
         // SAFETY: signal 0 only asks whether the process exists
         let gone = |pid| {
             let failed = unsafe { libc::kill(pid, 0) } != 0;
@@ -282,17 +318,49 @@ impl Engine {
         }
     }
 
+    /// Cancel before dispatching a new generation, even if the old clone
+    /// has not reported its PID yet. Only the parent can signal a child.
+    fn cancel(&mut self) {
+        match self.active.take() {
+            Some(Worker::Cold(mut child)) => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            Some(Worker::Clone { parent, retired }) => {
+                self.tell_snap(parent, if retired { "quit" } else { "cancel" });
+            }
+            None => {}
+        }
+    }
+
     /// Carries out the scheduler's decisions.
     fn act(&mut self, actions: Vec<Action>) {
         for a in actions {
             match a {
-                Action::Go { pid, generation } => self.tell_snap(pid, &format!("go {generation}")),
-                Action::Quit { pid } => self.tell_snap(pid, "quit"),
-                Action::Kill { pid } => kill(pid),
+                Action::Go { pid, generation } => {
+                    self.cancel();
+                    self.active = Some(Worker::Clone {
+                        parent: pid,
+                        retired: false,
+                    });
+                    self.tell_snap(pid, &format!("go {generation}"));
+                }
+                Action::Quit { pid } => match &mut self.active {
+                    // A snapshot can be evicted while its clone is still rendering.
+                    Some(Worker::Clone { parent, retired }) if *parent == pid => *retired = true,
+                    _ => self.tell_snap(pid, "quit"),
+                },
+                // A stale Run event can name an already reused PID.
+                Action::Kill { .. } => {}
                 Action::StartCold {
                     generation,
                     seed_dir,
-                } => self.start(generation, seed_dir.as_deref().map(Path::new)),
+                } => {
+                    self.cancel();
+                    self.start(generation, seed_dir.as_deref().map(Path::new));
+                }
                 Action::ArmWatchdog { generation } => {
                     let tx = self.tx.clone();
                     std::thread::spawn(move || {
@@ -369,7 +437,7 @@ impl Engine {
             Ok(child) => {
                 let pid = child.id() as i32;
                 self.last_cold = said.map(|f| (pid, f));
-                std::thread::spawn(move || drop(child.wait_with_output()));
+                self.active = Some(Worker::Cold(child));
                 crate::log(&format!("gen {generation}: cold start"));
                 let a = self.sched.started(generation, pid);
                 self.act(a);
@@ -475,6 +543,7 @@ impl Engine {
     /// Kills every process this engine started, directly or by forking.
     pub fn close(&mut self) {
         self.sched.close();
+        self.cancel();
         let _ = self.guard.wait();
         self.keep_run.take();
         let _ = self.cleanup.wait();

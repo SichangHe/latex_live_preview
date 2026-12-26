@@ -117,6 +117,12 @@ server-side engine
 server (`ltxp/src/main.rs`): one actor thread owns all state
 - stdin (LSP), event FIFO, HTTP connections, timers,
     SyncTeX workers send it `Msg`s
+- starting another generation cancels the previous one through its parent
+    - the server owns the cold child until it waits for it
+    - a parked snapshot waits for its clone and the command FIFO. The next
+        command stops any still-waitable clone before starting another.
+        Eviction of that parent waits until the next generation
+    - a late `run` event cannot authorize a signal
 - shutdown, SIGTERM/SIGHUP/SIGINT and stdin EOF stop TeX and bibliography
     tools and remove the run dir before the server replies or exits
     - a shell leads their process group across cold starts. On EOF from

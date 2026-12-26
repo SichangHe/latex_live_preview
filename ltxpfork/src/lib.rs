@@ -281,7 +281,7 @@ unsafe extern "C" fn l_detach(l: *mut lua_State) -> c_int {
 
 /// The server alone reads the event FIFO. If even its cleanup helpers die,
 /// parked snapshots still see the reader disappear and exit.
-fn wait_for_command(fd: c_int) -> std::io::Result<bool> {
+fn wait_for_command(fd: c_int, child: &mut c_int) -> std::io::Result<bool> {
     let Some(dir) = std::env::var_os("LTXP_RUN").map(PathBuf::from) else {
         return Ok(true);
     };
@@ -302,20 +302,45 @@ fn wait_for_command(fd: c_int) -> std::io::Result<bool> {
             revents: 0,
         },
     ];
-    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-        return Err(std::io::Error::last_os_error());
+    loop {
+        let timeout = if running(*child) {
+            50
+        } else {
+            *child = 0;
+            -1
+        };
+        match unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } {
+            0 => continue,
+            -1 => return Err(std::io::Error::last_os_error()),
+            _ => break,
+        }
     }
-    if fds[1].revents & (libc::POLLERR | libc::POLLHUP) != 0 {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(fds[1].revents & (libc::POLLERR | libc::POLLHUP) == 0)
 }
 
-/// `readline(fd)`: blocks reading one line from `fd`.
+/// A parked snapshot is single-threaded and never auto-reaps. Only a
+/// positive, still waitable child can be signalled before the next wait.
+fn running(child: c_int) -> bool {
+    child > 0 && unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) == 0 }
+}
+
+fn cancel(child: c_int) {
+    if running(child) {
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// `readline(fd, child)`: each new command or server exit ends the previous clone.
 unsafe extern "C" fn l_readline(l: *mut lua_State) -> c_int {
     unsafe {
         let fd = luaL_checkinteger(l, 1) as c_int;
-        if !matches!(wait_for_command(fd), Ok(true)) {
+        let mut child = luaL_checkinteger(l, 2) as c_int;
+        let command = wait_for_command(fd, &mut child);
+        cancel(child);
+        if !matches!(command, Ok(true)) {
             libc::_exit(0);
         }
         let mut buf = Vec::new();
@@ -332,6 +357,10 @@ unsafe extern "C" fn l_readline(l: *mut lua_State) -> c_int {
 unsafe extern "C" fn l_mkfifo(l: *mut lua_State) -> c_int {
     unsafe {
         let p = arg_str(l, 1);
+        // A parked snapshot must be the only reaper of the clones it forks.
+        if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
+            libc::_exit(1);
+        }
         libc::mkfifo(p.as_ptr(), 0o600);
         lua_pushinteger(l, libc::open(p.as_ptr(), libc::O_RDWR).into());
     }
@@ -356,20 +385,18 @@ unsafe extern "C" fn l_realpath(l: *mut lua_State) -> c_int {
     1
 }
 
-/// `autoreap(on)`: with `on`, exited children vanish at once instead of waiting to be
-/// collected, so whoever watches their PID sees that they are gone.
-unsafe extern "C" fn l_autoreap(l: *mut lua_State) -> c_int {
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = libc::SIG_DFL;
-        action.sa_flags = if lua_toboolean(l, 1) != 0 {
-            libc::SA_NOCLDWAIT
-        } else {
-            0
-        };
-        libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
-    }
-    0
+#[test]
+fn cancel_only_waitable_children() -> std::io::Result<()> {
+    let mut done = std::process::Command::new("true").spawn()?;
+    done.wait()?;
+    assert!(!running(done.id() as c_int));
+    cancel(done.id() as c_int);
+    let live = std::process::Command::new("sleep").arg("30").spawn()?;
+    let pid = live.id() as c_int;
+    assert!(running(pid));
+    cancel(pid);
+    assert!(!running(pid));
+    Ok(())
 }
 
 /// `reap()`: collects exited children without blocking.
@@ -387,14 +414,13 @@ unsafe extern "C" fn l_getpid(l: *mut lua_State) -> c_int {
 /// Called by Lua's `package.loadlib` with a valid state.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn luaopen_ltxpfork(l: *mut lua_State) -> c_int {
-    let fns: [(&CStr, LuaFn); 9] = [
+    let fns: [(&CStr, LuaFn); 8] = [
         (c"fork", l_fork),
         (c"detach", l_detach),
         (c"readline", l_readline),
         (c"mkfifo", l_mkfifo),
         (c"exit", l_exit),
         (c"reap", l_reap),
-        (c"autoreap", l_autoreap),
         (c"getpid", l_getpid),
         (c"realpath", l_realpath),
     ];
