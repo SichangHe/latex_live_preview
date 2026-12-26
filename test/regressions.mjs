@@ -241,6 +241,39 @@ CASES.replay = async () => {
   }
 };
 
+function killWithHelpers(server) {
+  const pid = server.pid;
+  const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/).map(Number);
+  const helpers = children.filter((id) => ["cat", "sh"].includes(fs.readFileSync(`/proc/${id}/comm`, "utf8").trim()));
+  if (!helpers.length) throw new Error("no cleanup helpers");
+  for (const id of helpers) process.kill(id, "SIGSTOP");
+  server.kill("SIGKILL");
+  for (const id of helpers) process.kill(id, "SIGKILL");
+}
+
+/** When no snapshot survived to clean up, the next start collects only the abandoned run. */
+if (process.platform === "linux" && fs.existsSync("/dev/shm")) CASES.abandonedRun = async () => {
+  const live = new Preview({ "main.tex": tex("stillhere") });
+  live.open("main.tex");
+  await live.shows(null, "stillhere");
+  const p = new Preview({ "main.tex": "\\documentclass{nosuchltxpclass}\n" });
+  p.open("main.tex");
+  await until("failed compile", () => p.viewer?.errors?.noPdf);
+  const run = p.runDir();
+  try {
+    killWithHelpers(p.server);
+    await until("server exit", () => p.server.signalCode);
+    const next = new Preview({ "main.tex": tex("newpaper") });
+    next.open("main.tex");
+    await next.shows(null, "newpaper");
+    if (fs.existsSync(run)) throw new Error("abandoned run survived restart");
+    live.change("main.tex", tex("stilleditable"));
+    await live.shows(null, "stilleditable");
+  } finally {
+    fs.rmSync(run, { recursive: true, force: true });
+  }
+};
+
 /** Even SIGKILL must not strand the preview's saved TeX processes. */
 async function killPreview(withHelpers) {
   const p = new Preview({ "main.tex": tex("alpha\\newpage bravo\\newpage charlie") });
@@ -251,17 +284,8 @@ async function killPreview(withHelpers) {
   const snapshots = fs.readdirSync(run).filter((f) => /^snap-\d+$/.test(f)).map((f) => Number(f.slice(5))).filter(alive);
   if (!snapshots.length) throw new Error("no live snapshots");
   try {
-    if (withHelpers) {
-      const pid = p.server.pid;
-      const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/).map(Number);
-      const helpers = children.filter((id) => ["cat", "sh"].includes(fs.readFileSync(`/proc/${id}/comm`, "utf8").trim()));
-      if (!helpers.length) throw new Error("no cleanup helpers");
-      for (const id of helpers) process.kill(id, "SIGSTOP");
-      p.server.kill("SIGKILL");
-      for (const id of helpers) process.kill(id, "SIGKILL");
-    } else {
-      p.server.kill("SIGKILL");
-    }
+    if (withHelpers) killWithHelpers(p.server);
+    else p.server.kill("SIGKILL");
     await until("snapshots and run directory to disappear", () => !fs.existsSync(run) && !snapshots.some(alive), 5000);
   } finally {
     for (const pid of snapshots) if (alive(pid)) process.kill(pid, "SIGKILL");

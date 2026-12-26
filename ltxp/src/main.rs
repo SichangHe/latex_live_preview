@@ -455,8 +455,10 @@ impl Server {
         let root = main_tex
             .parent()
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-        let base = if Path::new("/dev/shm").is_dir() {
-            PathBuf::from("/dev/shm")
+        let shm = Path::new("/dev/shm");
+        let base = if shm.is_dir() {
+            engine::collect_abandoned(shm);
+            shm.to_path_buf()
         } else {
             std::env::temp_dir()
         };

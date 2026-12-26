@@ -306,7 +306,7 @@ fn wait_for_command(fd: c_int) -> std::io::Result<bool> {
         return Err(std::io::Error::last_os_error());
     }
     if fds[1].revents & (libc::POLLERR | libc::POLLHUP) != 0 {
-        if std::fs::remove_file(events).is_ok() {
+        if std::fs::rename(events, dir.join(".cleanup-on-restart")).is_ok() {
             let _ = std::fs::remove_dir_all(dir);
         }
         return Ok(false);

@@ -125,7 +125,9 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
         ltxp itself died by SIGKILL
     - parked snapshots also poll the event FIFO while waiting for commands
         - if the server and both helpers die, the only reader disappears
-        - the snapshot that unlinks the FIFO removes the run dir
+        - the snapshot that renames the FIFO over the cleanup marker removes the run dir
+    - if there was no snapshot, the next start checks `/dev/shm` for
+        this user's marked run dirs and removes those whose FIFO has no reader
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this
