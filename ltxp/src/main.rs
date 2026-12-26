@@ -19,6 +19,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -736,6 +737,7 @@ impl Server {
             pdf.dir.clone(),
             p.root.clone(),
         );
+        let group = p.engine.process_group();
         let worker = std::thread::spawn(move || {
             // The run dir holds files the document writes itself (`filecontents`).
             let inputs = format!("{}:{}:", dir.display(), root.display());
@@ -751,6 +753,7 @@ impl Server {
             }
             cmd.env("BIBINPUTS", &inputs)
                 .env("BSTINPUTS", &inputs)
+                .process_group(group)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());

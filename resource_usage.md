@@ -5,7 +5,8 @@ Read from the code 2026-12-23 at 8713e30; nothing was measured for this check. L
 
 - disk: hardly any writing. TeX's output, the previewed PDF and unsaved text go to `/dev/shm` (memory); without `/dev/shm`, as on macOS, to the temporary folder on disk
     - output of older runs is deleted every 10 s, everything on exit
-    - ⚠️ after `kill -9` or a crash of `ltxp`, its folder `ltxp-*` stays in `/dev/shm` until the next reboot: remove it by hand when no `ltxp` runs
+    - 2026-12-26 on Linux, checked that killing the server with SIGKILL removed its folder and stopped the saved TeX processes
+        - each preview now keeps 2 extra processes asleep for cleanup (`sh` and `cat`), see `docs/engine.md`
     - programs that the document starts through shell-escape write into the project folder, as in a normal build
 - disk reads: while a preview runs, all non-hidden files in the project folder are looked up (time and size, no content) every 0.3 s, at most 4 levels deep and 512 folders
     - cheap on a local disk, since the system keeps this in memory; avoid it on a network drive or in a folder with very many files

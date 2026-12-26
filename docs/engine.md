@@ -117,8 +117,12 @@ server-side engine
 server (`ltxp/src/main.rs`): one actor thread owns all state
 - stdin (LSP), event FIFO, HTTP connections, timers,
     SyncTeX workers send it `Msg`s
-- SIGTERM/SIGHUP/SIGINT and stdin EOF kill all process groups and
-    remove the run dir
+- shutdown, SIGTERM/SIGHUP/SIGINT and stdin EOF stop TeX and bibliography
+    tools and remove the run dir before the server replies or exits
+    - a blocked `cat` leads their process group across cold starts
+    - a shell outside that group holds its pipe open and waits for EOF
+        from ltxp, then kills the group and removes the run dir even if
+        ltxp itself died by SIGKILL
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this

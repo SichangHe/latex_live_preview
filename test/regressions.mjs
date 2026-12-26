@@ -209,6 +209,11 @@ class Preview {
     return this.viewer.shows(what, ok, ms);
   }
 
+  runDir() {
+    const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+    return fs.realpathSync(path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${this.server.pid}-`))));
+  }
+
   async stop() {
     this.viewer?.sse.destroy();
     const exited = new Promise((r) => (this.server.exitCode === null && this.server.signalCode === null ? this.server.once("exit", r) : r()));
@@ -220,13 +225,30 @@ class Preview {
 
 const CASES = {};
 
+/** Even SIGKILL must not strand the preview's saved TeX processes. */
+CASES.killedServer = async () => {
+  const p = new Preview({ "main.tex": tex("alpha\\newpage bravo\\newpage charlie") });
+  p.open("main.tex");
+  await p.shows(null, "charlie");
+  await p.settled();
+  const run = p.runDir();
+  const snapshots = fs.readdirSync(run).filter((f) => /^snap-\d+$/.test(f)).map((f) => Number(f.slice(5))).filter(alive);
+  if (!snapshots.length) throw new Error("no live snapshots");
+  p.server.kill("SIGKILL");
+  try {
+    await until("snapshots and run directory to disappear", () => !fs.existsSync(run) && !snapshots.some(alive), 5000);
+  } finally {
+    for (const pid of snapshots) if (alive(pid)) process.kill(pid, "SIGKILL");
+    fs.rmSync(run, { recursive: true, force: true });
+  }
+};
+
 /** Emacs 29 can kill the server immediately after its shutdown reply. */
 CASES.shutdown = async () => {
   const p = new Preview({ "main.tex": tex("alphaword") });
   p.open("main.tex");
   await p.shows(null, "alphaword");
-  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
+  const run = p.runDir();
   await p.request("shutdown", null);
   if (fs.existsSync(run)) throw new Error("preview files still present after shutdown reply");
 };
@@ -442,8 +464,7 @@ CASES.largeOutputFile = async () => {
   p.editLine("main.tex", 2, "alphaword", "bravoword");
   await p.shows(null, (t) => t.includes("bravoword") && t.includes(`size${SIZE}`));
   await p.settled();
-  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-  const run = fs.realpathSync(path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`))));
+  const run = p.runDir();
   const inodes = new Map();
   for (const entry of fs.readdirSync(run, { recursive: true })) {
     const stat = fs.lstatSync(path.join(run, entry), { throwIfNoEntry: false });
@@ -538,8 +559,7 @@ CASES.detachFailure = async () => {
   await p.shows(null, "alphaword");
   await p.settled();
   const [, generation] = /out\/g(\d+)\//.exec(p.viewer.done.url);
-  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
+  const run = p.runDir();
   // a folder where the next clone wants its log file, standing in for a full disk
   fs.mkdirSync(path.join(run, `g${Number(generation) + 1}`, "main.log"), { recursive: true });
   const log = path.join(run, `g${generation}`, "main.log");

@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -39,8 +39,9 @@ pub struct Engine {
     native: PathBuf,
     tx: Sender<Msg>,
     sched: Scheduler<PathBuf>,
-    /// process groups of cold gens; every snapshot, clone and finisher is inside one
-    groups: Vec<i32>,
+    /// Leads the process group shared by all TeX generations and their forks.
+    leader: Child,
+    guard: Child,
     /// the process of the latest cold gen, and what it printed to stderr
     last_cold: Option<(i32, fs::File)>,
     /// canonical path of each raw path TeX reported
@@ -114,17 +115,46 @@ impl Engine {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(400);
+        // A blocked reader keeps the same process group alive across cold starts.
+        // Its pipe is held by the guard, whose own stdin closes even on SIGKILL.
+        let mut leader = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        let guard = Command::new("sh")
+            .args([
+                "-c",
+                r#"read -r unused
+                   kill -KILL "-$1" || failed=1
+                   rm -rf -- "$2" || exit 1
+                   exit "${failed:-0}""#,
+                "ltxp",
+            ])
+            .arg(leader.id().to_string())
+            .arg(&run_dir)
+            .stdin(Stdio::piped())
+            .stdout(leader.stdin.take().expect("piped stdin"))
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
         Ok(Self {
             main_tex,
             run_dir,
             native,
             tx,
             sched: Scheduler::new(max_snaps),
-            groups: vec![],
+            leader,
+            guard,
             last_cold: None,
             canonical: HashMap::new(),
             new_inputs: vec![],
         })
+    }
+
+    pub fn process_group(&self) -> i32 {
+        self.leader.id() as i32
     }
 
     pub fn generation(&self) -> u64 {
@@ -286,12 +316,11 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr.map_or_else(Stdio::null, Stdio::from))
-            .process_group(0)
+            .process_group(self.process_group())
             .spawn();
         match spawned {
             Ok(child) => {
                 let pid = child.id() as i32;
-                self.groups.push(pid);
                 self.last_cold = said.map(|f| (pid, f));
                 std::thread::spawn(move || drop(child.wait_with_output()));
                 crate::log(&format!("gen {generation}: cold start"));
@@ -399,8 +428,10 @@ impl Engine {
     /// Kills every process this engine started, directly or by forking.
     pub fn close(&mut self) {
         self.sched.close();
-        for g in self.groups.drain(..) {
-            kill(-g);
+        // wait closes the guard's stdin, triggering cleanup.
+        if !self.guard.wait().is_ok_and(|s| s.success()) {
+            kill(-self.process_group());
         }
+        let _ = self.leader.wait();
     }
 }
