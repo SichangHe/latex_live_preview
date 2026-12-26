@@ -316,7 +316,8 @@ async function killPreview(withHelpers) {
 }
 
 CASES.killedServer = () => killPreview(false);
-CASES.killedHelpers = () => killPreview(true);
+// macOS does not tell a snapshot that the event FIFO has no reader any more.
+if (process.platform === "linux") CASES.killedHelpers = () => killPreview(true);
 
 /** Emacs 29 can kill the server immediately after its shutdown reply. */
 CASES.shutdown = async () => {

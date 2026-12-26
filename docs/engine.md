@@ -102,8 +102,8 @@ server-side engine
     - the report quotes the last line on its stderr, e.g.
         a locale that the machine lacks; only for a cold gen, since
         its forks share that stderr
-    - parked snapshots reap their clones while polling for commands,
-        so a dead one cannot linger as a zombie and look alive
+    - parked snapshots reap their clones while polling for commands, so
+        a dead one cannot linger as a zombie and look alive
 - cold gens keep existing snapshots until their own replace them page by page
 - only events of the current gen count; older gens' snapshots are told to
     quit
@@ -119,28 +119,32 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
     SyncTeX workers send it `Msg`s
 - starting another generation cancels the previous one through its parent
     - the server owns the cold child until it waits for it
-    - a parked snapshot waits for its clone and the command FIFO. The next
-        command stops any still-waitable clone before starting another.
-        Eviction of that parent waits until the next generation
+    - a parked snapshot waits for its clone and the command FIFO.
+        The next command stops any still-waitable clone before starting
+        another. Eviction of that parent waits until the next generation
     - a late `run` event cannot authorize a signal
-- shutdown, SIGTERM/SIGHUP/SIGINT and stdin EOF stop TeX and bibliography
-    tools and remove the run dir before the server replies or exits
-    - a shell leads their process group across cold starts. On EOF from
-        ltxp it signals its own group with `kill -KILL 0`, so no saved
-        group number can target a later process
-    - a second shell removes the run dir after both the server and the
-        group leader close their pipe, even if ltxp itself died by SIGKILL
+- shutdown, SIGTERM/SIGHUP/SIGINT and stdin EOF stop TeX and
+    bibliography tools and remove the run dir before the server replies or
+    exits
+    - a shell leads their process group across cold starts.
+        On EOF from ltxp it signals its own group with `kill -KILL 0`, so
+        no saved group number can target a later process
+    - a second shell removes the run dir after both the server and
+        the group leader close their pipe, even if ltxp itself died by SIGKILL
     - parked snapshots also poll the event FIFO while waiting for commands
         - if the server and both helpers die, the only reader disappears
         - parked snapshots exit without touching the run dir
-    - on Linux, TeX and bibliography tools launched directly by ltxp
-        request SIGKILL if their parent dies, including during startup
+        - on macOS `poll` does not report this, so
+            there they stay until they are killed by hand (tried 2026-12-26)
+    - on Linux, TeX and bibliography tools launched directly by
+        ltxp request SIGKILL if their parent dies, including during startup
     - on Linux and macOS, startup locks a private per-user directory in
-        shared memory or temporary storage while collecting abandoned runs
-        and creating a new one. The server and helper share a lock file
-        beside the run. Collection requires its lock and a matching device
-        and inode. Removing the lock file last lets the next start retry
-        an interrupted removal.
+        shared memory or temporary storage while collecting abandoned runs and
+        creating a new one.
+        The server and helper share a lock file beside the run.
+        Collection requires its lock and a matching device and inode.
+        Removing the lock file last lets the next start retry an interrupted
+        removal.
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this
