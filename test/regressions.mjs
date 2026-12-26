@@ -211,7 +211,7 @@ class Preview {
   }
 
   runDir() {
-    const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+    const base = path.join(fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir(), `.ltxp-${process.getuid()}`);
     return fs.realpathSync(path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${this.server.pid}-`))));
   }
 
@@ -242,13 +242,14 @@ CASES.replay = async () => {
 };
 
 function killWithHelpers(server) {
+  server.kill("SIGSTOP");
   const pid = server.pid;
   const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/).map(Number);
   const helpers = children.filter((id) => ["cat", "sh"].includes(fs.readFileSync(`/proc/${id}/comm`, "utf8").trim()));
   if (!helpers.length) throw new Error("no cleanup helpers");
-  for (const id of helpers) process.kill(id, "SIGSTOP");
-  server.kill("SIGKILL");
+  // Both are unreaped children until the server starts shutdown.
   for (const id of helpers) process.kill(id, "SIGKILL");
+  server.kill("SIGKILL");
 }
 
 /** When no snapshot survived to clean up, the next start collects only the abandoned run. */
@@ -288,7 +289,6 @@ if (process.platform === "linux") CASES.killedDuringStartup = async () => {
     killWithHelpers(p.server);
     await until("TeX exit", () => !alive(pid), 3000);
   } finally {
-    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
     if (run) fs.rmSync(run, { recursive: true, force: true });
     bin.stop();
   }
@@ -306,9 +306,14 @@ async function killPreview(withHelpers) {
   try {
     if (withHelpers) killWithHelpers(p.server);
     else p.server.kill("SIGKILL");
+    if (withHelpers) {
+      await until("snapshots to exit", () => !snapshots.some(alive), 5000);
+      const next = new Preview({ "main.tex": tex("restart") });
+      next.open("main.tex");
+      await next.shows(null, "restart");
+    }
     await until("snapshots and run directory to disappear", () => !fs.existsSync(run) && !snapshots.some(alive), 5000);
   } finally {
-    for (const pid of snapshots) if (alive(pid)) process.kill(pid, "SIGKILL");
     fs.rmSync(run, { recursive: true, force: true });
   }
 }
@@ -745,7 +750,6 @@ CASES.shutdownBibtex = async () => {
     await p.request("shutdown", null);
     if (alive(pid)) throw new Error("BibTeX still running after shutdown");
   } finally {
-    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
     bin.stop();
   }
 };
@@ -765,7 +769,6 @@ CASES.hungBibtex = async () => {
     await p.shows("the new title", (t) => t.includes("Newtitle"), 120_000 + WAIT_MS);
     await until("the hung bibtex to be gone", () => !alive(pid));
   } finally {
-    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
     hung.stop();
   }
 };

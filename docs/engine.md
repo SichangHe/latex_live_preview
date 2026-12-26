@@ -125,11 +125,13 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
         ltxp itself died by SIGKILL
     - parked snapshots also poll the event FIFO while waiting for commands
         - if the server and both helpers die, the only reader disappears
-        - the snapshot that renames the FIFO over the cleanup marker removes the run dir
+        - parked snapshots exit without touching the run dir
     - on Linux, TeX and bibliography tools launched directly by ltxp
         request SIGKILL if their parent dies, including during startup
-    - if there was no snapshot, the next start checks `/dev/shm` for
-        this user's marked run dirs and removes those whose FIFO has no reader
+    - on Linux and macOS, startup locks a private per-user directory in
+        shared memory or temporary storage while collecting abandoned runs
+        and creating a new one. Only a matching, unlocked run file permits
+        collection. The server and cleanup helper share its lock until exit.
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this

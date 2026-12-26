@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -42,6 +42,7 @@ pub struct Engine {
     /// Leads the process group shared by all TeX generations and their forks.
     leader: Child,
     guard: Child,
+    _lock: fs::File,
     /// the process of the latest cold gen, and what it printed to stderr
     last_cold: Option<(i32, fs::File)>,
     /// canonical path of each raw path TeX reported
@@ -86,46 +87,12 @@ fn kill(pid: i32) {
     unsafe { libc::kill(pid, libc::SIGKILL) };
 }
 
-/// No worker can clean up if the server and helpers died before the first snapshot.
-/// Only reclaim our own marked scratch dirs whose event FIFO has lost its reader.
-pub fn collect_abandoned(base: &Path) {
-    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
-        if !entry.file_name().as_encoded_bytes().starts_with(b"ltxp-") {
-            continue;
-        }
-        let dir = entry.path();
-        if !entry
-            .metadata()
-            .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() })
-        {
-            continue;
-        }
-        let marker = dir.join(".cleanup-on-restart");
-        let Ok(meta) = marker.symlink_metadata() else {
-            continue;
-        };
-        let ev = if meta.file_type().is_fifo() {
-            marker
-        } else {
-            dir.join("ev")
-        };
-        if ev.symlink_metadata().is_ok_and(|m| m.file_type().is_fifo())
-            && fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-                .open(ev)
-                .is_err_and(|e| e.raw_os_error() == Some(libc::ENXIO))
-        {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-}
-
 impl Engine {
     /// Prepares `run_dir` (event FIFO, shadow dir, driver) and starts reading events into `tx`.
     pub fn new(
         main_tex: PathBuf,
         run_dir: PathBuf,
+        lock: fs::File,
         native: PathBuf,
         tx: Sender<Msg>,
     ) -> std::io::Result<Self> {
@@ -138,9 +105,6 @@ impl Engine {
             return Err(std::io::Error::last_os_error());
         }
         let f = fs::OpenOptions::new().read(true).write(true).open(&ev)?;
-        if run_dir.parent() == Some(Path::new("/dev/shm")) {
-            let _ = fs::File::create(run_dir.join(".cleanup-on-restart"));
-        }
         let etx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
@@ -166,7 +130,7 @@ impl Engine {
                 "-c",
                 r#"read -r unused
                    kill -KILL "-$1" || failed=1
-                   rm -rf -- "$2" || exit 1
+                   [ . -ef "$2" ] && rm -rf -- "$2" || exit 1
                    exit "${failed:-0}""#,
                 "ltxp",
             ])
@@ -174,7 +138,8 @@ impl Engine {
             .arg(&run_dir)
             .stdin(Stdio::piped())
             .stdout(leader.stdin.take().expect("piped stdin"))
-            .stderr(Stdio::null())
+            .current_dir(&run_dir)
+            .stderr(lock.try_clone()?)
             .process_group(0)
             .spawn()?;
         Ok(Self {
@@ -185,6 +150,7 @@ impl Engine {
             sched: Scheduler::new(max_snaps),
             leader,
             guard,
+            _lock: lock,
             last_cold: None,
             canonical: HashMap::new(),
             new_inputs: vec![],

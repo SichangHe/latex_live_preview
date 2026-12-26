@@ -5,6 +5,7 @@
 mod engine;
 mod http;
 mod lsp;
+mod run_dir;
 mod sync;
 mod uninstall;
 mod watch;
@@ -18,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -456,18 +457,10 @@ impl Server {
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
         let shm = Path::new("/dev/shm");
         let base = if shm.is_dir() {
-            engine::collect_abandoned(shm);
             shm.to_path_buf()
         } else {
             std::env::temp_dir()
         };
-        let run_dir = base.join(format!(
-            "ltxp-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_micros())
-        ));
         let port = std::env::var("LTXP_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -478,13 +471,16 @@ impl Server {
                 return self.show_message(1, &format!("ltxp: cannot listen on port {port}: {e}"));
             }
         };
-        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
-            return log(&format!("cannot create {}: {e}", run_dir.display()));
-        }
-        let run_dir = std::fs::canonicalize(&run_dir).unwrap_or(run_dir);
+        let (run_dir, lock) = match run_dir::create(&base) {
+            Ok(run) => run,
+            Err(e) => {
+                return self.show_message(1, &format!("ltxp: cannot create run directory: {e}"));
+            }
+        };
         let engine = match Engine::new(
             main_tex.clone(),
             run_dir.clone(),
+            lock,
             self.native.clone(),
             self.tx.clone(),
         ) {
@@ -1161,7 +1157,6 @@ impl Server {
                 drop(stop);
                 let _ = worker.join();
             }
-            let _ = std::fs::remove_dir_all(&p.run_dir);
         }
     }
 

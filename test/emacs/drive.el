@@ -33,6 +33,7 @@
          (run-hooks 'post-command-hook))
         (`("quit")
          ;; Docker kills every process once Emacs exits, so let the server clean up first.
+         (drive-put "pid" (number-to-string (process-id (jsonrpc--process (eglot-current-server)))))
          (eglot-shutdown (eglot-current-server))
          (sleep-for 1)
          (kill-emacs 0)))))

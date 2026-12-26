@@ -69,5 +69,6 @@ await until("point jump", () => read("point") === `${line} 3`, 10000);
 cmd("quit");
 await new Promise((r) => emacs.on("exit", r));
 await sleep(1000);
-if (fs.readdirSync("/dev/shm").some((d) => d.startsWith("ltxp-"))) fail("run dir left behind");
+const runs = path.join(fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir(), `.ltxp-${process.getuid()}`);
+if (!read("pid") || fs.readdirSync(runs).some((d) => d.startsWith(`ltxp-${read("pid")}-`))) fail("run dir left behind");
 fs.rmSync(work, { recursive: true, force: true });
