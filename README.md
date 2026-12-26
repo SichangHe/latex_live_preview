@@ -45,7 +45,7 @@ Viewer keys: `+`, `-` and `0` zoom.
 ## Environment
 
 - `LTXP_PORT`: viewer port (default: random)
-- `LTXP_MAX_SNAPS`: saved process copies to keep (default 400, about 5 MB each)
+- `LTXP_MAX_SNAPS`: saved process copies to keep (default 400, about 5 MB of RAM each). Build files also use shared memory under `/dev/shm` when available.
 
 ## Limits
 
