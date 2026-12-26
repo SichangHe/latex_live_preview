@@ -67,6 +67,7 @@ class Viewer {
         buf = lines.pop();
         for (const line of lines.filter((l) => l.startsWith("data: "))) {
           const msg = JSON.parse(line.slice(6));
+          if (msg.type === "pdf") this.lastPdf = msg;
           if (msg.type === "pdf" && msg.kind === "done") this.done = msg;
           if (msg.type === "errors") this.errors = msg;
           if (msg.type === "reveal") this.reveal = msg;
@@ -224,6 +225,21 @@ class Preview {
 }
 
 const CASES = {};
+
+/** A viewer connecting after a finished compile must not see a stale partial last. */
+CASES.replay = async () => {
+  const p = new Preview({ "main.tex": tex("firstpage\\newpage lastpage") });
+  p.open("main.tex");
+  await p.shows(null, "lastpage");
+  await p.settled();
+  const tab = new Viewer(p.viewer.url, p.path("tab.pdf"));
+  try {
+    await until("replayed errors", () => tab.errors);
+    if (tab.lastPdf?.kind !== "done") throw new Error(JSON.stringify(tab.lastPdf));
+  } finally {
+    tab.sse.destroy();
+  }
+};
 
 /** Even SIGKILL must not strand the preview's saved TeX processes. */
 CASES.killedServer = async () => {

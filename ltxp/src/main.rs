@@ -384,7 +384,8 @@ impl Server {
             Msg::Sse(mut s) => {
                 let Some(p) = &mut self.project else { return };
                 let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-                let replay: String = [&p.done, &p.partial]
+                let partial = p.shown().filter(|pdf| pdf.kind == Kind::Partial);
+                let replay: String = [p.done.as_ref(), partial]
                     .into_iter()
                     .flatten()
                     .map(|pdf| format!("data: {}\n\n", pdf_msg(pdf, 1)))
