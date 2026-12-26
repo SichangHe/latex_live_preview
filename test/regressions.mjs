@@ -67,6 +67,7 @@ class Viewer {
         buf = lines.pop();
         for (const line of lines.filter((l) => l.startsWith("data: "))) {
           const msg = JSON.parse(line.slice(6));
+          if (msg.type === "pdf") this.lastPdf = msg;
           if (msg.type === "pdf" && msg.kind === "done") this.done = msg;
           if (msg.type === "errors") this.errors = msg;
           if (msg.type === "reveal") this.reveal = msg;
@@ -209,6 +210,11 @@ class Preview {
     return this.viewer.shows(what, ok, ms);
   }
 
+  runDir() {
+    const base = path.join(fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir(), `.ltxp-${process.getuid()}`);
+    return fs.realpathSync(path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${this.server.pid}-`))));
+  }
+
   async stop() {
     this.viewer?.sse.destroy();
     const exited = new Promise((r) => (this.server.exitCode === null && this.server.signalCode === null ? this.server.once("exit", r) : r()));
@@ -219,6 +225,108 @@ class Preview {
 }
 
 const CASES = {};
+
+/** A viewer connecting after a finished compile must not see a stale partial last. */
+CASES.replay = async () => {
+  const p = new Preview({ "main.tex": tex("firstpage\\newpage lastpage") });
+  p.open("main.tex");
+  await p.shows(null, "lastpage");
+  await p.settled();
+  const tab = new Viewer(p.viewer.url, p.path("tab.pdf"));
+  try {
+    await until("replayed errors", () => tab.errors);
+    if (tab.lastPdf?.kind !== "done") throw new Error(JSON.stringify(tab.lastPdf));
+  } finally {
+    tab.sse.destroy();
+  }
+};
+
+function killWithHelpers(server) {
+  server.kill("SIGSTOP");
+  const pid = server.pid;
+  const processes = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8" }).split("\n").map((l) => l.trim().split(/\s+/));
+  const helpers = processes.filter(([, parent, ...args]) => Number(parent) === pid && args.some((a) => /^ltxp-(guard|cleanup)$/.test(a))).map(([id]) => Number(id));
+  if (helpers.length !== 2) throw new Error(`${helpers.length} cleanup helpers`);
+  // Both are unreaped children until the server starts shutdown.
+  for (const id of helpers) process.kill(id, "SIGKILL");
+  server.kill("SIGKILL");
+}
+
+/** When no snapshot survived to clean up, the next start collects only the abandoned run. */
+CASES.abandonedRun = async () => {
+  const live = new Preview({ "main.tex": tex("stillhere") });
+  live.open("main.tex");
+  await live.shows(null, "stillhere");
+  const p = new Preview({ "main.tex": "\\documentclass{nosuchltxpclass}\n" });
+  p.open("main.tex");
+  await until("failed compile", () => p.viewer?.errors?.noPdf);
+  const run = p.runDir();
+  killWithHelpers(p.server);
+  await until("server exit", () => p.server.signalCode);
+  const next = new Preview({ "main.tex": tex("newpaper") });
+  next.open("main.tex");
+  await next.shows(null, "newpaper");
+  if (fs.existsSync(run)) throw new Error("abandoned run survived restart");
+  live.change("main.tex", tex("stilleditable"));
+  await live.shows(null, "stilleditable");
+};
+
+/** TeX may still be starting, before it has opened the server's event FIFO. */
+if (process.platform === "linux") CASES.killedDuringStartup = async () => {
+  const bin = new Folder({});
+  bin.write("lualatex", `#!/bin/sh\necho $$ > '${bin.path("pid")}'\nexec sleep 60\n`);
+  fs.chmodSync(bin.path("lualatex"), 0o755);
+  const p = new Preview({ "main.tex": tex("alpha") }, { env: { PATH: `${bin.dir}:${process.env.PATH}` } });
+  let pid, run;
+  try {
+    p.open("main.tex");
+    pid = Number(await until("TeX startup", () => fs.existsSync(bin.path("pid")) && fs.readFileSync(bin.path("pid"), "utf8").trim()));
+    run = p.runDir();
+    killWithHelpers(p.server);
+    await until("TeX exit", () => !alive(pid), 3000);
+  } finally {
+    bin.stop();
+  }
+  const next = new Preview({ "main.tex": tex("restart") });
+  next.open("main.tex");
+  await next.shows(null, "restart");
+  if (fs.existsSync(run)) throw new Error("abandoned startup survived restart");
+  const marker = path.join(path.dirname(run), "." + path.basename(run) + ".lock");
+  if (fs.existsSync(marker)) throw new Error("orphan run lock " + marker);
+};
+
+/** Even SIGKILL must not strand the preview's saved TeX processes. */
+async function killPreview(withHelpers) {
+  const p = new Preview({ "main.tex": tex("alpha\\newpage bravo\\newpage charlie") });
+  p.open("main.tex");
+  await p.shows(null, "charlie");
+  await p.settled();
+  const run = p.runDir();
+  const snapshots = fs.readdirSync(run).filter((f) => /^snap-\d+$/.test(f)).map((f) => Number(f.slice(5))).filter(alive);
+  if (!snapshots.length) throw new Error("no live snapshots");
+  if (withHelpers) killWithHelpers(p.server);
+  else p.server.kill("SIGKILL");
+  if (withHelpers) {
+    await until("snapshots to exit", () => !snapshots.some(alive), 5000);
+    const next = new Preview({ "main.tex": tex("restart") });
+    next.open("main.tex");
+    await next.shows(null, "restart");
+  }
+  await until("snapshots and run directory to disappear", () => !fs.existsSync(run) && !snapshots.some(alive), 5000);
+}
+
+CASES.killedServer = () => killPreview(false);
+CASES.killedHelpers = () => killPreview(true);
+
+/** Emacs 29 can kill the server immediately after its shutdown reply. */
+CASES.shutdown = async () => {
+  const p = new Preview({ "main.tex": tex("alphaword") });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  const run = p.runDir();
+  await p.request("shutdown", null);
+  if (fs.existsSync(run)) throw new Error("preview files still present after shutdown reply");
+};
 
 /** Sub-files reached through `..` or a symlink follow the editor buffer. */
 CASES.sibling = async () => {
@@ -407,7 +515,7 @@ CASES.nvimSharedFolder = () => inNeovim(
     remote("setline(1, 'typedword')");
     remote('execute("doautocmd TextChanged")');
     await b.shows(null, "typedword");
-    const n_clients = remote("luaeval('#vim.lsp.get_clients({ name = \"ltxp\" })')");
+    const n_clients = remote("luaeval('#(vim.lsp.get_clients or vim.lsp.get_active_clients)({ name = \"ltxp\" })')");
     if (n_clients !== "2") throw new Error(`${n_clients} previews for 2 papers`);
   },
 );
@@ -431,8 +539,7 @@ CASES.largeOutputFile = async () => {
   p.editLine("main.tex", 2, "alphaword", "bravoword");
   await p.shows(null, (t) => t.includes("bravoword") && t.includes(`size${SIZE}`));
   await p.settled();
-  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-  const run = fs.realpathSync(path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`))));
+  const run = p.runDir();
   const inodes = new Map();
   for (const entry of fs.readdirSync(run, { recursive: true })) {
     const stat = fs.lstatSync(path.join(run, entry), { throwIfNoEntry: false });
@@ -527,8 +634,7 @@ CASES.detachFailure = async () => {
   await p.shows(null, "alphaword");
   await p.settled();
   const [, generation] = /out\/g(\d+)\//.exec(p.viewer.done.url);
-  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
-  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
+  const run = p.runDir();
   // a folder where the next clone wants its log file, standing in for a full disk
   fs.mkdirSync(path.join(run, `g${Number(generation) + 1}`, "main.log"), { recursive: true });
   const log = path.join(run, `g${generation}`, "main.log");
@@ -628,6 +734,23 @@ CASES.editDuringBibtex = async () => {
   }
 };
 
+/** Stopping a preview while BibTeX runs must not leave it behind. */
+CASES.shutdownBibtex = async () => {
+  const bin = new Folder({});
+  bin.write("bibtex", `#!/bin/sh\necho $$ > '${bin.path("pid")}'\nexec sleep 60\n`);
+  fs.chmodSync(bin.path("bibtex"), 0o755);
+  let pid;
+  try {
+    const p = new Preview({ "main.tex": tex(cited), "refs.bib": bibEntry("Oldtitle") }, { env: { PATH: `${bin.dir}${path.delimiter}${process.env.PATH}` } });
+    p.open("main.tex");
+    pid = Number(await until("bibtex", () => fs.existsSync(bin.path("pid")) && fs.readFileSync(bin.path("pid"), "utf8").trim()));
+    await p.request("shutdown", null);
+    if (alive(pid)) throw new Error("BibTeX still running after shutdown");
+  } finally {
+    bin.stop();
+  }
+};
+
 /** A bibtex that never exits is killed, and what waited for it still arrives. */
 CASES.hungBibtex = async () => {
   const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, "bibtex")).find((f) => fs.existsSync(f));
@@ -643,7 +766,6 @@ CASES.hungBibtex = async () => {
     await p.shows("the new title", (t) => t.includes("Newtitle"), 120_000 + WAIT_MS);
     await until("the hung bibtex to be gone", () => !alive(pid));
   } finally {
-    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
     hung.stop();
   }
 };

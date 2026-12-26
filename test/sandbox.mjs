@@ -13,6 +13,8 @@ const ltxp = process.argv[2] ?? join(import.meta.dirname, "../target/release/ltx
 const root = mkdtempSync(join(tmpdir(), "ltxp-lock-"));
 const [home, bin, runs, secret] = ["home", "bin", "runs", "secret.txt"].map((name) => join(root, name));
 for (const dir of [home, bin, runs]) mkdirSync(dir);
+const base = join(runs, `.ltxp-${process.getuid()}`);
+const runDirs = () => (existsSync(base) ? readdirSync(base).filter((name) => name.startsWith("ltxp-")) : []);
 const opened = join(root, "opened");
 writeFileSync(join(bin, "xdg-open"), `#!/bin/sh\necho "$1" >> ${opened}\n`);
 chmodSync(join(bin, "xdg-open"), 0o755);
@@ -79,7 +81,7 @@ const server = createServer((socket) => (connections++, socket.destroy()));
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const { port } = server.address();
 
-const runDir = () => join(runs, readdirSync(runs)[0]);
+const runDir = () => join(base, runDirs()[0]);
 /** Lets a document plant links that ltxp would follow if it were unlocked: ltxp copies aux files
  * into the next run, serves `/out/NAME/main.pdf`, and mirrors unsaved
  * text under `shadow`. Returns which of them worked. */
@@ -106,7 +108,7 @@ async function followLinks(name, env) {
   const main = join(paper, "main.tex");
   send("initialized", {});
   send("textDocument/didOpen", { textDocument: { uri: uri(main), text: readFileSync(main, "utf8") } });
-  const found = { planted: await until("links", () => readdirSync(runs)[0] && existsSync(join(runDir(), "planted"))) };
+  const found = { planted: await until("links", () => runDirs()[0] && existsSync(join(runDir(), "planted"))) };
   const url = child.log.match(/viewer at (\S+)/)[1];
   found.served = (await fetch(`${url}out/g9999p1/main.pdf`).then((response) => response.text(), String)).includes("TOPSECRET");
   const copies = () => readdirSync(runDir()).filter((dir) => /^g\d+$/.test(dir) && dir !== "g1").map((dir) => join(runDir(), dir, "stolen.aux"));
@@ -120,7 +122,7 @@ async function followLinks(name, env) {
   return found;
 }
 
-const parts = process.argv[3] ?? "1234567";
+const parts = process.argv[3] ?? "12345678";
 // 1. A folder that is shared from the start.
 const python = (code) => `python3 -c "${code}"`;
 const connect = (socket) => python(`import socket;s=socket.socket(${socket});s.connect(('127.0.0.1',${port}));print('REACHED')`);
@@ -160,7 +162,7 @@ rmSync(opened, { force: true });
 child = run(ltxp, [join(dir, "main.tex")], locked ? {} : { LTXP_SANDBOX: "off" });
 got = listen(child);
 const connectedBefore = connections;
-if (await until("probes", () => readdirSync(runs)[0] && existsSync(join(runDir(), "probe.txt")) && readFileSync(join(runDir(), "probe.txt"), "utf8").endsWith("END\n"))) {
+if (await until("probes", () => runDirs()[0] && existsSync(join(runDir(), "probe.txt")) && readFileSync(join(runDir(), "probe.txt"), "utf8").endsWith("END\n"))) {
   for (const line of readFileSync(join(runDir(), "probe.txt"), "utf8").split("\n").filter((l) => l.includes("\t"))) {
     const [probe, result, detail] = line.split("\t");
     if (!locked && result !== "REACHED" && probe === "start a program outside") console.log("NOT TESTED", probe, "| fails here unlocked too |", detail);
@@ -180,7 +182,7 @@ if (locked) {
   check("the page opens in the browser", await until("xdg-open", () => existsSync(opened), 3000));
 }
 check(`${name}: ltxp stops`, await stop(child));
-check(`${name}: it leaves no run dir`, readdirSync(runs).length === 0, readdirSync(runs).join());
+check(`${name}: it leaves no run dir`, runDirs().length === 0, runDirs().join());
 }
 
 // 2. Sharing starts while the preview runs.
@@ -197,7 +199,7 @@ mkdirSync(join(later, ".teamtypev"));
 check("sharing locks a running preview", await until("a new preview", () => previews(got) > 1, 5000));
 check("the PDF comes back", await until("PDF", () => done(got.slice(got.findLastIndex((message) => message.type === "run")))));
 check("at the same address", child.log.match(/viewer at \S+/g).every((line) => line.endsWith(first)));
-await until("old run dir gone", () => readdirSync(runs).length === 1, 5000);
+await until("old run dir gone", () => runDirs().length === 1, 5000);
 check("the document tried and got nothing", existsSync(join(runDir(), "tried")) && readFileSync(join(runDir(), "read"), "utf8") === "");
 rmSync(join(later, ".teamtypev"), { recursive: true });
 await stop(child);
@@ -221,7 +223,7 @@ child = run(ltxp, [join(reader, "main.tex")]);
 got = listen(child);
 check("a shared folder beside: locks once read", await until("a new preview", () => previews(got) > 1));
 check("a shared folder beside: PDF", await until("PDF", () => done(got.slice(got.findLastIndex((message) => message.type === "run")))));
-await until("old run dir gone", () => readdirSync(runs).length === 1, 5000);
+await until("old run dir gone", () => runDirs().length === 1, 5000);
 check("a shared folder beside: then gets nothing", existsSync(join(runDir(), "tried")) && readFileSync(join(runDir(), "read"), "utf8") === "");
 await stop(child);
 const caches = readdirSync(join(home, ".cache/ltxp/locked-texmf-var"));
@@ -234,7 +236,7 @@ writeFileSync(join(paper, "refs.bib"), "@book{key, author={Ann Author}, title={F
 if (parts.includes("4")) {
 child = run(ltxp, [join(paper, "main.tex")]);
 got = listen(child);
-const bibliography = () => readdirSync(runs)[0] && readdirSync(runDir()).filter((name) => /^g\d+$/.test(name)).some((name) => existsSync(join(runDir(), name, "main.bbl")) && readFileSync(join(runDir(), name, "main.bbl"), "utf8").includes("Found Title"));
+const bibliography = () => runDirs()[0] && readdirSync(runDir()).filter((name) => /^g\d+$/.test(name)).some((name) => existsSync(join(runDir(), name, "main.bbl")) && readFileSync(join(runDir(), name, "main.bbl"), "utf8").includes("Found Title"));
 check("bibtex runs", await until("bibliography", bibliography));
 await until("PDF", () => done(got));
 await sleep(2000);
@@ -277,7 +279,7 @@ check("locked, it follows none", locked.planted && locked.reran && !locked.serve
 if (parts.includes("7")) {
 const alive = () => readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).filter((pid) => {
   try {
-    return readFileSync(`/proc/${pid}/environ`, "utf8").includes(`\0LTXP_RUN=${runs}/`);
+    return readFileSync(`/proc/${pid}/environ`, "utf8").includes(`\0LTXP_RUN=${base}/`);
   } catch {
     return false;
   }
@@ -292,6 +294,30 @@ for (const [name, body] of [["endless", "\\loop\\iftrue\\repeat"], ["snapshots",
     check(`${what} ends when ltxp is killed`, await until("no LaTeX", () => alive().length === 0, 5000));
     for (const pid of alive()) process.kill(pid, "SIGKILL");
   }
+}
+
+// 8. A locked snapshot may not signal its clone, so ltxp must end one that never does.
+if (parts.includes("8")) {
+const page = (last) => `\\documentclass{article}\\begin{document}\nOne\\newpage\nTwo\\newpage\n${last}\n\\end{document}\n`;
+const endless = join(project("endless", "One", true), "main.tex");
+writeFileSync(endless, page("Three"));
+child = run(ltxp, [endless]);
+got = listen(child);
+const done = () => got.filter((message) => message.type === "pdf" && message.kind === "done").length;
+check("locked: three pages", await until("the first PDF", () => done() > 0));
+await sleep(3000);
+for (const round of [1, 2]) {
+  const before = done();
+  writeFileSync(endless, page("\\loop\\iftrue\\repeat"));
+  await sleep(2500);
+  check(`round ${round}: the endless edit resumes from a page and shows nothing`, done() === before && child.log.includes("resume after page"), child.log.slice(-300));
+  writeFileSync(endless, page(`Four${round}`));
+  check(`round ${round}: the edit after it compiles`, await until("a new PDF", () => done() > before, 15000), child.log.slice(-400));
+  // else ltxp compiled from scratch, and the endless run goes on
+  check(`round ${round}: from the same page, so the endless run ended`, !child.log.includes("did not resume"), child.log.slice(-400));
+  await sleep(1500);
+}
+await stop(child);
 }
 
 await finish();

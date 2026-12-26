@@ -20,7 +20,7 @@ const docs = {};
 const pages = [null];
 let defaultSize = { w: 612, h: 792 };
 /** `+`/`-` scale pages relative to fitting the window width; `0` resets. */
-let userZoom = 1;
+let userZoom = history.state?.userZoom ?? 1;
 const zoom = () => userZoom * Math.min(2, (innerWidth - 24) / defaultSize.w);
 
 /** Which loaded PDF shows page `i`. */
@@ -112,9 +112,12 @@ async function load(msg) {
     const vp = (await doc.getPage(1)).getViewport({ scale: 1 });
     defaultSize = { w: vp.width, h: vp.height };
   }
-  const first = pages.length <= 1;
   layout();
-  if (first && lastReveal) reveal(lastReveal);
+  if (history.state?.position && (msg.kind === "done" || pages[history.state.position.page])) {
+    goTo(history.state.position);
+    history.replaceState(null, "");
+  }
+  if (markerPage === null && lastReveal) reveal(lastReveal);
   await renderVisible();
   old?.doc.destroy();
   statusEl.textContent = `gen ${msg.gen} ${msg.kind}`;
@@ -279,7 +282,7 @@ async function reveal(msg, scroll = true) {
   const atEnd = typeof end === "string" && before.length >= MIN_MATCH;
   const after = atEnd ? "" : msg.after;
   lastReveal = msg;
-  // before the first PDF has loaded, `load` replays this once pages exist
+  // The first partial PDF may not reach the cursor. Retry until its marker is placed.
   if (pages.length <= 1) return;
   const seq = ++revealSeq;
   const recs = records?.length ? records : [{ page, box }];
@@ -381,17 +384,38 @@ addEventListener("resize", () => {
   layout();
   renderVisible();
 });
-const es = new EventSource("/events");
-es.onopen = () => (statusEl.textContent = "connected");
-es.onerror = () => (statusEl.textContent = "disconnected");
 let run;
-es.onmessage = (e) => {
+function onMessage(e) {
   const msg = JSON.parse(e.data);
   if (msg.type === "run") {
     // Another preview answers here now and counts its PDFs from 1; ours would hide them.
-    if (run && run !== msg.id) location.reload();
+    if (run && run !== msg.id) reloadInPlace();
     run = msg.id;
   } else if (msg.type === "pdf") load(msg);
   else if (msg.type === "reveal") reveal(msg);
   else if (msg.type === "errors") showErrors(msg);
-};
+}
+
+function reloadInPlace() {
+  history.replaceState({ userZoom, position: here() }, "");
+  location.reload();
+}
+
+let connectedOnce = false;
+function connect() {
+  const es = new EventSource("/events");
+  es.onmessage = onMessage;
+  es.onopen = () => {
+    // A restarted server reuses generation numbers and PDF URLs.
+    if (connectedOnce) {
+      return reloadInPlace();
+    }
+    connectedOnce = true;
+    statusEl.textContent = "connected";
+  };
+  es.onerror = () => {
+    statusEl.textContent = "disconnected";
+    if (es.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+  };
+}
+connect();

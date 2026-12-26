@@ -213,7 +213,7 @@ else {
   send({ method: "exit" });
 }
 await sleep(1000);
-const runBase = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+const runBase = path.join(fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir(), `.ltxp-${process.getuid()}`);
 const leftover = fs.readdirSync(runBase).filter((d) => d.startsWith(`ltxp-${server.pid}-`));
 if (leftover.length) fail(`run dir left behind: ${leftover}`);
 if (!failed) console.log(`ok ${path.basename(srcDir)}`);

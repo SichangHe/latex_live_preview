@@ -21,7 +21,7 @@ const emacs = spawn("docker", [
   "run", "--rm", "--name", name, "--network", "host", "-v", "/:/host", "-v", `${work}:${work}`, "-v", `${plugin}:${plugin}:ro`, "-v", `${import.meta.dirname}:/drive:ro`,
   "-e", `LTXP_PORT=${PORT}`, "-e", `LTXP_TEST_DIR=${work}`, "-e", `LTXP_PLUGIN=${plugin}/ltxp.el`,
   "-e", `LTXP_TEST_CMD=chroot --userspec=${uid} /host env PATH=${process.env.PATH} HOME=${os.homedir()} ${ROOT}/target/release/ltxp`,
-  "silex/emacs:30", "emacs", "--batch", "-l", "/drive/drive.el",
+  `silex/emacs:${process.env.EMACS_VERSION ?? "30"}`, "emacs", "--batch", "-l", "/drive/drive.el",
 ], { stdio: ["ignore", "ignore", fs.openSync(path.join(work, "emacs.err"), "w")] });
 const fail = (m) => {
   console.log(`FAIL emacs: ${m}; kept ${work}`);
@@ -69,5 +69,6 @@ await until("point jump", () => read("point") === `${line} 3`, 10000);
 cmd("quit");
 await new Promise((r) => emacs.on("exit", r));
 await sleep(1000);
-if (fs.readdirSync("/dev/shm").some((d) => d.startsWith("ltxp-"))) fail("run dir left behind");
+const runs = path.join(fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir(), `.ltxp-${process.getuid()}`);
+if (!read("pid") || fs.readdirSync(runs).some((d) => d.startsWith(`ltxp-${read("pid")}-`))) fail("run dir left behind");
 fs.rmSync(work, { recursive: true, force: true });

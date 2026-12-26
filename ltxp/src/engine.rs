@@ -1,5 +1,6 @@
 //! LuaLaTeX generations and their snapshots; see `docs/engine.md`.
 use crate::Msg;
+use crate::run_dir::Run;
 use crate::sandbox::Inside;
 use std::collections::HashMap;
 use std::fs;
@@ -34,6 +35,91 @@ pub struct Pdf {
     pub seed: u64,
 }
 
+#[test]
+fn late_cancel_after_reap_ignores_reused_number() -> std::io::Result<()> {
+    let mut engine = Engine::new(
+        PathBuf::new(),
+        Run::start(&std::env::temp_dir())?,
+        PathBuf::new(),
+        Inside::default(),
+        std::sync::mpsc::channel().0,
+    )?;
+    let old = Command::new("true").spawn()?;
+    let pid = old.id() as i32;
+    engine.sched.started(engine.generation(), pid);
+    engine.active = Some(Worker::Cold(old));
+    let start = std::time::Instant::now();
+    while engine.gone() != [pid] {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    engine.cancel();
+    assert!(engine.active.is_none());
+    // Model the old number having been assigned to an unrelated child.
+    let mut other = Command::new("cat").stdin(Stdio::piped()).spawn()?;
+    engine.act(vec![Action::Kill {
+        pid: other.id() as i32,
+    }]);
+    let status = other.wait()?;
+    engine.close();
+    assert!(status.success());
+    Ok(())
+}
+
+#[test]
+fn retry_partial_cleanup() -> std::io::Result<()> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let parent = std::env::temp_dir().join(format!("ltxp-retry-{}", std::process::id()));
+    fs::create_dir(&parent)?;
+    let run = Run::start(&parent)?;
+    let dir = run.dir.clone();
+    let mut engine = Engine::new(
+        PathBuf::new(),
+        run,
+        PathBuf::new(),
+        Inside::default(),
+        std::sync::mpsc::channel().0,
+    )?;
+    let blocked = dir.join("blocked");
+    fs::create_dir(&blocked)?;
+    fs::write(blocked.join("file"), "keep")?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0))?;
+    engine.close();
+    drop(engine);
+    assert!(blocked.exists());
+    crate::run_dir::wait_for_release(&dir)?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
+    let next = crate::run_dir::create(&parent)?;
+    let recovered = !dir.exists();
+    drop(next);
+    fs::remove_dir_all(parent)?;
+    assert!(recovered);
+    Ok(())
+}
+
+#[test]
+fn guard_leads_its_own_group() -> std::io::Result<()> {
+    let run = Run::start(&std::env::temp_dir())?;
+    let dir = run.dir.clone();
+    let mut engine = Engine::new(
+        PathBuf::new(),
+        run,
+        PathBuf::new(),
+        Inside::default(),
+        std::sync::mpsc::channel().0,
+    )?;
+    let guard = engine.run.guard.id() as i32;
+    let group = engine.run.group();
+    engine.close();
+    assert!(!dir.exists());
+    assert_eq!(guard, group);
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(engine.run.guard.wait()?.signal(), Some(libc::SIGKILL));
+    Ok(())
+}
+
 /// Runs TeX processes as `ltxp_core::sched::Scheduler` decides.
 pub struct Engine {
     /// tells its events from those of engines before it
@@ -43,9 +129,8 @@ pub struct Engine {
     native: PathBuf,
     tx: Sender<Msg>,
     sched: Scheduler<PathBuf>,
-    /// process groups of cold gens; every snapshot, clone and finisher is inside one
-    groups: Vec<i32>,
-    guard: Option<Guard>,
+    run: Run,
+    active: Option<Worker>,
     /// the process of the latest cold gen, and what it printed to stderr
     last_cold: Option<(i32, fs::File)>,
     /// canonical path of each raw path TeX reported
@@ -89,54 +174,21 @@ pub fn seed_sig(dir: &Path) -> u64 {
     h.finish()
 }
 
-fn kill(pid: i32) {
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-}
-
-/// A shell that kills the TeX process groups once ltxp is gone: killed with SIGKILL or out of
-/// memory, ltxp cannot do it, and a document in an endless loop would run on forever.
-struct Guard(Child);
-
-impl Guard {
-    fn new() -> std::io::Result<Self> {
-        // The end of its input is the end of ltxp.
-        let script =
-            r#"while read -r g; do gs="$gs $g"; done; for g in $gs; do kill -9 "-$g"; done"#;
-        Command::new("/bin/sh")
-            .args(["-c", script])
-            .current_dir("/")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // out of reach of a signal to ltxp's own group
-            .process_group(0)
-            .spawn()
-            .map(Self)
-    }
-
-    fn watch(&mut self, group: i32) -> std::io::Result<()> {
-        self.0
-            .stdin
-            .as_mut()
-            .map_or(Ok(()), |stdin| writeln!(stdin, "{group}"))
-    }
-
-    /// Ends it without killing anything.
-    fn dismiss(mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+enum Worker {
+    Cold(Child),
+    Clone { parent: i32, retired: bool },
 }
 
 impl Engine {
     /// Prepares `run_dir` (event FIFO, shadow dir, driver) and starts reading events into `tx`.
     pub fn new(
         main_tex: PathBuf,
-        run_dir: PathBuf,
+        run: Run,
         native: PathBuf,
         inside: Inside,
         tx: Sender<Msg>,
     ) -> std::io::Result<Self> {
+        let run_dir = run.dir.clone();
         fs::create_dir_all(run_dir.join("shadow"))?;
         fs::write(run_dir.join("driver.lua"), DRIVER)?;
         let ev = run_dir.join("ev");
@@ -167,14 +219,38 @@ impl Engine {
             native,
             tx,
             sched: Scheduler::new(max_snaps),
-            groups: vec![],
-            guard: None,
+            run,
+            active: None,
             last_cold: None,
             canonical: HashMap::new(),
             new_inputs: vec![],
             inside,
             stopped: false,
         })
+    }
+
+    /// Stop direct children even if both helpers die while a tool is starting.
+    pub fn tool(&self, name: &str) -> Command {
+        let mut cmd = Command::new(name);
+        cmd.process_group(self.run.group());
+        #[cfg(target_os = "linux")]
+        {
+            let server = std::process::id() as i32;
+            // Only system calls between fork and exec. Check for death before prctl too.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != server {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        self.inside.prepare(&mut cmd);
+        cmd
     }
 
     pub fn generation(&self) -> u64 {
@@ -187,7 +263,17 @@ impl Engine {
     }
 
     /// The processes compiling now that no longer exist.
-    pub fn gone(&self) -> Vec<i32> {
+    pub fn gone(&mut self) -> Vec<i32> {
+        if let Some(Worker::Cold(child)) = &mut self.active {
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            return self
+                .sched
+                .running()
+                .iter()
+                .copied()
+                .filter(|_| exited)
+                .collect();
+        }
         // SAFETY: signal 0 only asks whether the process exists
         let gone = |pid| {
             let failed = unsafe { libc::kill(pid, 0) } != 0;
@@ -241,11 +327,13 @@ impl Engine {
         std::mem::take(&mut self.new_inputs)
     }
 
-    /// Kills a run whose PID came through the event FIFO. The document can write there too, so only
-    /// processes of this engine die: not `-1`, which means every process of the user.
+    /// Kills a run whose parent may not: a locked snapshot cannot send signals to its clone. The PID
+    /// came through the event FIFO, where the document can write too, and may be reused by now, so
+    /// only TeX processes of this engine die.
     fn kill_run(&self, pid: i32) {
-        if pid > 1 && self.groups.contains(&unsafe { libc::getpgid(pid) }) {
-            kill(pid);
+        let group = self.run.group();
+        if pid > 1 && pid != group && unsafe { libc::getpgid(pid) } == group {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
 
@@ -263,17 +351,48 @@ impl Engine {
         }
     }
 
+    /// Cancel before dispatching a new generation, even if the old clone
+    /// has not reported its PID yet. Only the parent can signal a child.
+    fn cancel(&mut self) {
+        match self.active.take() {
+            Some(Worker::Cold(mut child)) => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            Some(Worker::Clone { parent, retired }) => {
+                self.tell_snap(parent, if retired { "quit" } else { "cancel" });
+            }
+            None => {}
+        }
+    }
+
     /// Carries out the scheduler's decisions.
     fn act(&mut self, actions: Vec<Action>) {
         for a in actions {
             match a {
-                Action::Go { pid, generation } => self.tell_snap(pid, &format!("go {generation}")),
-                Action::Quit { pid } => self.tell_snap(pid, "quit"),
+                Action::Go { pid, generation } => {
+                    self.cancel();
+                    self.active = Some(Worker::Clone {
+                        parent: pid,
+                        retired: false,
+                    });
+                    self.tell_snap(pid, &format!("go {generation}"));
+                }
+                Action::Quit { pid } => match &mut self.active {
+                    // A snapshot can be evicted while its clone is still rendering.
+                    Some(Worker::Clone { parent, retired }) if *parent == pid => *retired = true,
+                    _ => self.tell_snap(pid, "quit"),
+                },
                 Action::Kill { pid } => self.kill_run(pid),
                 Action::StartCold {
                     generation,
                     seed_dir,
-                } => self.start(generation, seed_dir.as_deref().map(Path::new)),
+                } => {
+                    self.cancel();
+                    self.start(generation, seed_dir.as_deref().map(Path::new));
+                }
                 Action::ArmWatchdog { generation } => {
                     let tx = self.tx.clone();
                     std::thread::spawn(move || {
@@ -323,9 +442,8 @@ impl Engine {
         );
         let said = self.nameless_file().ok();
         let stderr = said.as_ref().and_then(|f| f.try_clone().ok());
-        let mut command = Command::new("lualatex");
-        self.inside.prepare(&mut command);
-        let spawned = command
+        let spawned = self
+            .tool("lualatex")
             .args([
                 "--shell-escape",
                 "-synctex=-1",
@@ -349,31 +467,17 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr.map_or_else(Stdio::null, Stdio::from))
-            .process_group(0)
             .spawn();
         match spawned {
             Ok(child) => {
                 let pid = child.id() as i32;
-                self.groups.push(pid);
-                self.guard(pid);
                 self.last_cold = said.map(|f| (pid, f));
-                std::thread::spawn(move || drop(child.wait_with_output()));
+                self.active = Some(Worker::Cold(child));
                 crate::log(&format!("gen {generation}: cold start"));
                 let a = self.sched.started(generation, pid);
                 self.act(a);
             }
             Err(e) => crate::log(&format!("gen {generation}: cannot start lualatex: {e}")),
-        }
-    }
-
-    /// Has `group` killed should ltxp die without a chance to do it.
-    fn guard(&mut self, group: i32) {
-        let watched = match &mut self.guard {
-            Some(guard) => guard.watch(group),
-            none => Guard::new().and_then(|guard| none.insert(guard).watch(group)),
-        };
-        if let Err(e) = watched {
-            crate::log(&format!("LaTeX may outlive a killed ltxp: {e}"));
         }
     }
 
@@ -474,17 +578,19 @@ impl Engine {
     /// Ends all compiling for good; what was compiled stays.
     pub fn stop(&mut self) {
         self.stopped = true;
-        self.close();
+        self.sched.close();
+        self.cancel();
     }
 
     /// Kills every process this engine started, directly or by forking.
     pub fn close(&mut self) {
         self.sched.close();
-        for g in self.groups.drain(..) {
-            kill(-g);
-        }
-        if let Some(guard) = self.guard.take() {
-            guard.dismiss();
+        self.cancel();
+        if !self.run.end() {
+            crate::log(&format!(
+                "cleanup failed for {}, will retry on next start",
+                self.run_dir.display()
+            ));
         }
     }
 }

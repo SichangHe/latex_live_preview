@@ -29,6 +29,17 @@
 (defconst ltxp-modes '(latex-mode LaTeX-mode tex-mode TeX-mode plain-tex-mode latex-ts-mode)
   "Major modes whose buffers use ltxp.")
 
+(defclass ltxp-server (eglot-lsp-server) ()
+  "Handle preview clicks even with Emacs 29's Eglot, which lacks window/showDocument.")
+
+(cl-defmethod eglot-handle-request
+  ((_server ltxp-server) (_method (eql window/showDocument)) &key uri selection &allow-other-keys)
+  "Jump to SELECTION in the source file at URI."
+  (find-file (eglot--uri-to-path uri))
+  (when selection
+    (goto-char (eglot--lsp-position-to-point (plist-get selection :start))))
+  '(:success t))
+
 (defvar-local ltxp--timer nil)
 
 (defvar ltxp-sync t "Whether the preview follows point.")
@@ -123,7 +134,7 @@ SERVER previews one paper.  If this buffer is of another one, ask whether to swi
                (cons ltxp-modes
                      (lambda (&rest _)
                        ;; Other open buffers may belong to other papers.
-                       (append ltxp-command
+                       (append (when (< emacs-major-version 30) '(ltxp-server)) ltxp-command
                                `(:initializationOptions
                                  (:openBrowser :json-false
                                   ,@(when buffer-file-name (list :preview (ltxp--uri))))))))))

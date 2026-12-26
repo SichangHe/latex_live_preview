@@ -5,6 +5,7 @@
 mod engine;
 mod http;
 mod lsp;
+mod run_dir;
 mod sandbox;
 mod sync;
 mod uninstall;
@@ -19,10 +20,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Like latexmk's default `$max_repeat`; reruns stop earlier once aux files are stable.
@@ -84,9 +85,8 @@ pub enum Msg {
 /// What must happen outside the lock, on a thread started before it.
 enum Outside {
     Open(String),
-    RemoveAll(PathBuf),
-    /// Removes an empty folder, and answers when it is done.
-    Remove(PathBuf, Sender<()>),
+    /// Makes a run dir under this folder.
+    Start(PathBuf, Sender<std::io::Result<run_dir::Run>>),
 }
 
 fn outside() -> Sender<Outside> {
@@ -106,12 +106,8 @@ fn outside() -> Sender<Outside> {
                         .stderr(std::process::Stdio::null())
                         .spawn();
                 }
-                Outside::RemoveAll(dir) => {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-                Outside::Remove(dir, done) => {
-                    let _ = std::fs::remove_dir(dir);
-                    let _ = done.send(());
+                Outside::Start(base, started) => {
+                    let _ = started.send(run_dir::Run::start(&base));
                 }
             }
         }
@@ -125,23 +121,26 @@ pub fn log(m: &str) {
     eprintln!("[ltxp] {m}");
 }
 
-/// Waits for `child`, killing it if it takes longer than `limit`.
-fn wait_or_kill(mut child: Child, limit: Duration) {
+/// Stops the bibliography tool on timeout or when its project closes.
+fn wait_or_kill(mut child: Child, limit: Duration, stop: Receiver<()>) {
     let start = Instant::now();
     while let Ok(None) = child.try_wait() {
         if start.elapsed() > limit {
             log(&format!(
                 "killing a bibtex/biber that runs for over {limit:?}"
             ));
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
+        } else if stop.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
     }
 }
 
 fn main() {
+    // Children must stay waitable even if the invoking editor ignored SIGCHLD.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         Some("--version" | "-V") => return println!("ltxp {}", env!("CARGO_PKG_VERSION")),
@@ -317,7 +316,7 @@ struct Project {
     /// content hash of each watched file as last seen on disk
     disk_hash: HashMap<PathBuf, u64>,
     /// bibtex/biber is running: its run counts as compiling, and no second one starts
-    bib_running: bool,
+    bib_running: Option<(Sender<()>, std::thread::JoinHandle<()>)>,
     /// bibtex/biber must run again after the next compile: it was asked for while already
     /// running, or what it wrote came too late for the compile it was meant for
     bib_owed: bool,
@@ -343,7 +342,9 @@ impl Project {
 
     /// TeX or bibtex/biber is at work, or TeX only just stopped.
     fn busy(&self) -> bool {
-        self.engine.busy() || self.bib_running || self.ending == Some(self.engine.generation())
+        self.engine.busy()
+            || self.bib_running.is_some()
+            || self.ending == Some(self.engine.generation())
     }
 
     fn broadcast(&mut self, v: &Value) {
@@ -455,7 +456,8 @@ impl Server {
             Msg::Sse(mut s) => {
                 let Some(p) = &mut self.project else { return };
                 let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-                let replay: String = [&p.done, &p.partial]
+                let partial = p.shown().filter(|pdf| pdf.kind == Kind::Partial);
+                let replay: String = [p.done.as_ref(), partial]
                     .into_iter()
                     .flatten()
                     .map(|pdf| format!("data: {}\n\n", pdf_msg(pdf, 1)))
@@ -546,28 +548,18 @@ impl Server {
         let main_tex = p.main_tex.clone();
         let port = p.url.trim_end_matches('/').rsplit(':').next();
         let port = port.and_then(|port| port.parse().ok());
-        p.engine.close();
         for client in &p.clients {
             let _ = client.shutdown(std::net::Shutdown::Both);
         }
         if let Some(stop) = p.stop.take() {
             stop.stop();
         }
-        let old = p.run_dir.clone();
-        self.project = None;
+        self.close_project();
         self.show_message(
             3,
             "ltxp: this folder is shared, so LaTeX now runs locked in",
         );
         self.start_project_on(main_tex, port);
-        // `remove_dir_all` removes links, not what they lead to.
-        let _ = self.outside.send(Outside::RemoveAll(old));
-    }
-
-    fn remove_empty(&self, dir: PathBuf) {
-        let (done, wait) = channel();
-        let _ = self.outside.send(Outside::Remove(dir, done));
-        let _ = wait.recv_timeout(Duration::from_secs(1));
     }
 
     /// Locks this thread if documents in `root` need it.
@@ -616,20 +608,14 @@ impl Server {
         let root = main_tex
             .parent()
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+        let shm = Path::new("/dev/shm");
         let base = if let Some(base) = std::env::var_os("LTXP_RUN_BASE") {
             base.into()
-        } else if Path::new("/dev/shm").is_dir() {
-            PathBuf::from("/dev/shm")
+        } else if shm.is_dir() {
+            shm.to_path_buf()
         } else {
             std::env::temp_dir()
         };
-        let run_dir = base.join(format!(
-            "ltxp-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_micros())
-        ));
         let port = port
             .or_else(|| std::env::var("LTXP_PORT").ok()?.parse().ok())
             .unwrap_or(0);
@@ -648,15 +634,20 @@ impl Server {
                 return self.show_message(1, &format!("ltxp: cannot listen on port {port}: {e}"));
             }
         };
-        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
-            return log(&format!("cannot create {}: {e}", run_dir.display()));
-        }
-        let run_dir = std::fs::canonicalize(&run_dir).unwrap_or(run_dir);
+        let (started, wait) = channel();
+        let _ = self.outside.send(Outside::Start(base, started));
+        let run = match wait.recv().map_err(std::io::Error::other).flatten() {
+            Ok(run) => run,
+            Err(e) => {
+                return self.show_message(1, &format!("ltxp: cannot create run directory: {e}"));
+            }
+        };
+        let run_dir = run.dir.clone();
         // From here on this thread, and all threads and programs it starts, may be locked.
         self.lock(&root, &run_dir);
         let engine = match Engine::new(
             main_tex.clone(),
-            run_dir.clone(),
+            run,
             self.native.clone(),
             self.inside.clone(),
             self.tx.clone(),
@@ -690,7 +681,7 @@ impl Server {
             auto_reruns: 0,
             diagnosed: HashSet::new(),
             disk_hash: HashMap::new(),
-            bib_running: false,
+            bib_running: None,
             bib_owed: false,
             ending: None,
             deferred: Deferred::default(),
@@ -738,7 +729,7 @@ impl Server {
         if p.engine.id != id {
             return; // from a preview that ended
         }
-        p.bib_running = false;
+        p.bib_running = None;
         if p.engine.generation() == generation {
             return p.engine.cold(Some(dir));
         }
@@ -914,26 +905,24 @@ impl Server {
                 p.auto_reruns += 1;
                 return p.engine.cold(Some(&pdf.dir));
             }
-            Rerun::BibThenCold if p.bib_running => return p.bib_owed = true,
+            Rerun::BibThenCold if p.bib_running.is_some() => return p.bib_owed = true,
             Rerun::BibThenCold => p.auto_reruns += 1,
         }
-        p.bib_running = true;
+        let (stop, stopped) = channel();
         let bib = if bib == Bib::Biber { "biber" } else { "bibtex" };
-        let (id, inside, tx, generation, dir, root) = (
+        let (id, tx, generation, dir, root) = (
             p.engine.id,
-            self.inside.clone(),
             self.tx.clone(),
             p.engine.generation(),
             pdf.dir.clone(),
             p.root.clone(),
         );
-        std::thread::spawn(move || {
+        let mut cmd = p.engine.tool(bib);
+        let worker = std::thread::spawn(move || {
             // The run dir holds files the document writes itself (`filecontents`).
             let inputs = format!("{}:{}:", dir.display(), root.display());
             // bibtex runs in the project dir like a normal build, so `\bibliography{../refs}`
             // resolves there, and writes `main.bbl` next to the run's `main.aux`.
-            let mut cmd = Command::new(bib);
-            inside.prepare(&mut cmd);
             if bib == "bibtex" {
                 cmd.arg(dir.join("main"))
                     .current_dir(&root)
@@ -947,10 +936,11 @@ impl Server {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if let Ok(child) = cmd.spawn() {
-                wait_or_kill(child, BIB_LIMIT);
+                wait_or_kill(child, BIB_LIMIT, stopped);
             }
             let _ = tx.send(Msg::BibDone(id, generation, dir));
         });
+        p.bib_running = Some((stop, worker));
     }
 
     /// Removes run dirs the viewer no longer needs.
@@ -1007,7 +997,7 @@ impl Server {
     /// A process that just finished looks gone while its `done` event is still on the way, so
     /// ask again after a moment.
     fn check_alive(&mut self) {
-        let Some(p) = &self.project else { return };
+        let Some(p) = &mut self.project else { return };
         for pid in p.engine.gone() {
             let tx = self.tx.clone();
             std::thread::spawn(move || {
@@ -1362,7 +1352,10 @@ impl Server {
                 }
                 self.send(json!({ "id": id, "result": result }));
             }
-            "shutdown" => self.send(json!({ "id": id, "result": null })),
+            "shutdown" => {
+                self.close_project();
+                self.send(json!({ "id": id, "result": null }));
+            }
             "exit" => self.quit(),
             "" => {}
             _ if !id.is_null() => self.send(json!({ "id": id, "error": { "code": -32601, "message": format!("unsupported: {method}") } })),
@@ -1381,16 +1374,18 @@ impl Server {
     }
 
     /// Kills all TeX processes and removes scratch files.
-    fn quit(&mut self) {
-        if let Some(p) = &mut self.project {
+    fn close_project(&mut self) {
+        if let Some(mut p) = self.project.take() {
             p.engine.close();
-            let run_dir = p.run_dir.clone();
-            // The lock allows emptying the folder but not removing it from its parent.
-            let _ = std::fs::remove_dir_all(&run_dir);
-            if self.locked.is_some() {
-                self.remove_empty(run_dir);
+            if let Some((stop, worker)) = p.bib_running {
+                drop(stop);
+                let _ = worker.join();
             }
         }
+    }
+
+    fn quit(&mut self) {
+        self.close_project();
         std::process::exit(0);
     }
 }
