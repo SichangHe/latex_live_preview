@@ -102,8 +102,8 @@ server-side engine
     - the report quotes the last line on its stderr, e.g.
         a locale that the machine lacks; only for a cold gen, since
         its forks share that stderr
-    - parked snapshots auto-reap their clones (`SA_NOCLDWAIT`), or
-        a dead one would linger as a zombie and look alive
+    - parked snapshots reap their clones while polling for commands,
+        so a dead one cannot linger as a zombie and look alive
 - cold gens keep existing snapshots until their own replace them page by page
 - only events of the current gen count; older gens' snapshots are told to
     quit
@@ -137,8 +137,10 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
         request SIGKILL if their parent dies, including during startup
     - on Linux and macOS, startup locks a private per-user directory in
         shared memory or temporary storage while collecting abandoned runs
-        and creating a new one. Only a matching, unlocked run file permits
-        collection. The server and cleanup helper share its lock until exit.
+        and creating a new one. The server and helper share a lock file
+        beside the run. Collection requires its lock and a matching device
+        and inode. Removing the lock file last lets the next start retry
+        an interrupted removal.
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this

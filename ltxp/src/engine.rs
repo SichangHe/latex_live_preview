@@ -42,8 +42,17 @@ fn late_cancel_after_reap_ignores_reused_number() -> std::io::Result<()> {
         PathBuf::new(),
         std::sync::mpsc::channel().0,
     )?;
-    let mut old = Command::new("true").spawn()?;
-    old.wait()?;
+    let old = Command::new("true").spawn()?;
+    let pid = old.id() as i32;
+    engine.sched.started(engine.generation(), pid);
+    engine.active = Some(Worker::Cold(old));
+    let start = std::time::Instant::now();
+    while engine.gone() != [pid] {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    engine.cancel();
+    assert!(engine.active.is_none());
     // Model the old number having been assigned to an unrelated child.
     let mut other = Command::new("cat").stdin(Stdio::piped()).spawn()?;
     engine.act(vec![Action::Kill {
@@ -52,6 +61,37 @@ fn late_cancel_after_reap_ignores_reused_number() -> std::io::Result<()> {
     let status = other.wait()?;
     engine.close();
     assert!(status.success());
+    Ok(())
+}
+
+#[test]
+fn retry_partial_cleanup() -> std::io::Result<()> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let parent = std::env::temp_dir().join(format!("ltxp-retry-{}", std::process::id()));
+    fs::create_dir(&parent)?;
+    let (dir, lock) = crate::run_dir::create(&parent)?;
+    let mut engine = Engine::new(
+        PathBuf::new(),
+        dir.clone(),
+        lock,
+        PathBuf::new(),
+        std::sync::mpsc::channel().0,
+    )?;
+    let blocked = dir.join("blocked");
+    fs::create_dir(&blocked)?;
+    fs::write(blocked.join("file"), "keep")?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0))?;
+    engine.close();
+    drop(engine);
+    assert!(blocked.exists());
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
+    let next = crate::run_dir::create(&parent)?;
+    let recovered = !dir.exists();
+    drop(next);
+    fs::remove_dir_all(parent)?;
+    assert!(recovered);
     Ok(())
 }
 
@@ -176,14 +216,15 @@ impl Engine {
         let cleanup = Command::new("sh")
             .args([
                 "-c",
-                r#"read -r unused; [ . -ef "$1" ] && exec rm -rf -- "$1""#,
+                r#"read -r unused; [ . -ef "$1" ] && rm -rf -- "$1" && rm -f -- "$2""#,
                 "ltxp-cleanup",
             ])
             .arg(&run_dir)
+            .arg(crate::run_dir::marker(&run_dir))
             .current_dir(&run_dir)
             .stdin(reader)
-            .stdout(Stdio::null())
-            .stderr(lock.try_clone()?)
+            .stdout(lock.try_clone()?)
+            .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
         Ok(Self {
@@ -546,6 +587,11 @@ impl Engine {
         self.cancel();
         let _ = self.guard.wait();
         self.keep_run.take();
-        let _ = self.cleanup.wait();
+        if !self.cleanup.wait().is_ok_and(|status| status.success()) {
+            crate::log(&format!(
+                "cleanup failed for {}, will retry on next start",
+                self.run_dir.display()
+            ));
+        }
     }
 }

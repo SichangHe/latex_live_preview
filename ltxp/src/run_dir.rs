@@ -6,7 +6,17 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const LOCK: &str = ".ltxp-lock";
+pub fn marker(run: &Path) -> PathBuf {
+    run.with_file_name(format!(
+        ".{}.lock",
+        run.file_name().expect("run name").to_string_lossy()
+    ))
+}
+
+fn identity(run: &Path) -> io::Result<String> {
+    let m = run.symlink_metadata()?;
+    Ok(format!("ltxp {} {}", m.dev(), m.ino()))
+}
 
 fn private(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| {
@@ -20,7 +30,7 @@ fn collect_abandoned(base: &Path) -> io::Result<()> {
         if !entry.file_name().as_encoded_bytes().starts_with(b"ltxp-") || !private(&dir) {
             continue;
         }
-        let path = dir.join(LOCK);
+        let path = marker(&dir);
         let Ok(lock) = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -35,12 +45,13 @@ fn collect_abandoned(base: &Path) -> io::Result<()> {
             && m.uid() == unsafe { libc::geteuid() }
             && m.nlink() == 1
             && (&lock).take(256).read_to_end(&mut name).is_ok()
-            && name == entry.file_name().as_encoded_bytes()
+            && identity(&dir).is_ok_and(|id| name == id.as_bytes())
             && path
                 .symlink_metadata()
                 .is_ok_and(|p| p.ino() == m.ino() && p.dev() == m.dev())
+            && fs::remove_dir_all(dir).is_ok()
         {
-            let _ = fs::remove_dir_all(dir);
+            let _ = fs::remove_file(path);
         }
     }
     Ok(())
@@ -72,9 +83,9 @@ pub fn create(parent: &Path) -> io::Result<(PathBuf, File)> {
         .as_nanos();
     let run = base.join(format!("ltxp-{}-{stamp}", std::process::id()));
     builder.create(&run)?;
-    let lock = File::create_new(run.join(LOCK))?;
+    let lock = File::create_new(marker(&run))?;
     lock.lock()?;
-    (&lock).write_all(run.file_name().expect("run name").as_encoded_bytes())?;
+    (&lock).write_all(identity(&run)?.as_bytes())?;
     Ok((run, lock))
 }
 
@@ -107,21 +118,34 @@ fn simultaneous_starts() -> io::Result<()> {
     assert!(dead.exists());
     let other = live.with_file_name("ltxp-123-456");
     fs::DirBuilder::new().mode(0o700).create(&other)?;
-    File::create(other.join(LOCK))?;
+    // A replacement at a previously marked path has a different identity.
+    let (replaced, original) = create(&parent)?;
+    fs::rename(&replaced, replaced.with_file_name("moved"))?;
+    fs::DirBuilder::new().mode(0o700).create(&replaced)?;
+    drop(original);
+    File::create(marker(&other))?;
     std::os::unix::fs::symlink(&other, live.with_file_name("ltxp-link"))?;
-    drop(first);
+    // Only the helper retains the original lock when the two servers start.
+    let mut helper = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(first)
+        .spawn()?;
     let barrier = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                barrier.wait();
-                let (dir, _lock) = create(&parent).expect("start");
-                barrier.wait();
-                assert!(dir.exists() && live.exists() && !dead.exists());
-            });
-        }
+    let start = || {
+        barrier.wait();
+        create(&parent)
+    };
+    let (one, two) = std::thread::scope(|scope| {
+        let peer = scope.spawn(start);
+        (start(), peer.join().expect("second startup"))
     });
-    assert!(other.exists());
+    let (one, _one_lock) = one?;
+    let (two, _two_lock) = two?;
+    assert!(dead.exists() && one.exists() && two.exists());
+    assert!(replaced.exists());
+    helper.wait()?;
+    let _next = create(&parent)?;
+    assert!(!dead.exists() && one.exists() && two.exists() && live.exists() && other.exists());
     drop(held);
     fs::remove_dir_all(parent)
 }
