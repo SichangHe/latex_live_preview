@@ -244,16 +244,16 @@ CASES.replay = async () => {
 function killWithHelpers(server) {
   server.kill("SIGSTOP");
   const pid = server.pid;
-  const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/).map(Number);
-  const helpers = children.filter((id) => ["cat", "sh"].includes(fs.readFileSync(`/proc/${id}/comm`, "utf8").trim()));
-  if (!helpers.length) throw new Error("no cleanup helpers");
+  const processes = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8" }).split("\n").map((l) => l.trim().split(/\s+/));
+  const helpers = processes.filter(([, parent, ...args]) => Number(parent) === pid && args.some((a) => /^ltxp-(guard|cleanup)$/.test(a))).map(([id]) => Number(id));
+  if (helpers.length !== 2) throw new Error(`${helpers.length} cleanup helpers`);
   // Both are unreaped children until the server starts shutdown.
   for (const id of helpers) process.kill(id, "SIGKILL");
   server.kill("SIGKILL");
 }
 
 /** When no snapshot survived to clean up, the next start collects only the abandoned run. */
-if (process.platform === "linux" && fs.existsSync("/dev/shm")) CASES.abandonedRun = async () => {
+CASES.abandonedRun = async () => {
   const live = new Preview({ "main.tex": tex("stillhere") });
   live.open("main.tex");
   await live.shows(null, "stillhere");
@@ -316,7 +316,7 @@ async function killPreview(withHelpers) {
 }
 
 CASES.killedServer = () => killPreview(false);
-if (process.platform === "linux") CASES.killedHelpers = () => killPreview(true);
+CASES.killedHelpers = () => killPreview(true);
 
 /** Emacs 29 can kill the server immediately after its shutdown reply. */
 CASES.shutdown = async () => {
