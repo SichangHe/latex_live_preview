@@ -89,6 +89,27 @@ pub fn create(parent: &Path) -> io::Result<(PathBuf, File)> {
     Ok((run, lock))
 }
 
+/// Parallel tests can fork with inherited descriptors until exec. Establish
+/// that all copies have closed before testing a nonblocking collection.
+#[cfg(test)]
+pub fn wait_for_release(run: &Path) -> io::Result<()> {
+    let file = File::open(marker(run))?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return file.unlock(),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "run lock still held"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 #[test]
 fn unrelated_folder_survives() -> std::io::Result<()> {
     let base = std::env::temp_dir().join(format!("ltxp-test-{}", std::process::id()));
@@ -144,6 +165,7 @@ fn simultaneous_starts() -> io::Result<()> {
     assert!(dead.exists() && one.exists() && two.exists());
     assert!(replaced.exists());
     helper.wait()?;
+    wait_for_release(&dead)?;
     let _next = create(&parent)?;
     assert!(!dead.exists() && one.exists() && two.exists() && live.exists() && other.exists());
     drop(held);

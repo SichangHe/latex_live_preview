@@ -86,6 +86,7 @@ fn retry_partial_cleanup() -> std::io::Result<()> {
     engine.close();
     drop(engine);
     assert!(blocked.exists());
+    crate::run_dir::wait_for_release(&dir)?;
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
     let next = crate::run_dir::create(&parent)?;
     let recovered = !dir.exists();
