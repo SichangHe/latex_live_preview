@@ -19,7 +19,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -740,13 +739,12 @@ impl Server {
             pdf.dir.clone(),
             p.root.clone(),
         );
-        let group = p.engine.process_group();
+        let mut cmd = p.engine.tool(bib);
         let worker = std::thread::spawn(move || {
             // The run dir holds files the document writes itself (`filecontents`).
             let inputs = format!("{}:{}:", dir.display(), root.display());
             // bibtex runs in the project dir like a normal build, so `\bibliography{../refs}`
             // resolves there, and writes `main.bbl` next to the run's `main.aux`.
-            let mut cmd = Command::new(bib);
             if bib == "bibtex" {
                 cmd.arg(dir.join("main"))
                     .current_dir(&root)
@@ -756,7 +754,6 @@ impl Server {
             }
             cmd.env("BIBINPUTS", &inputs)
                 .env("BSTINPUTS", &inputs)
-                .process_group(group)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());

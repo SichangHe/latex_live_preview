@@ -191,8 +191,31 @@ impl Engine {
         })
     }
 
-    pub fn process_group(&self) -> i32 {
+    fn process_group(&self) -> i32 {
         self.leader.id() as i32
+    }
+
+    /// Stop direct children even if both helpers die while a tool is starting.
+    pub fn tool(&self, name: &str) -> Command {
+        let mut cmd = Command::new(name);
+        cmd.process_group(self.process_group());
+        #[cfg(target_os = "linux")]
+        {
+            let server = std::process::id() as i32;
+            // Only system calls between fork and exec. Check for death before prctl too.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != server {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        cmd
     }
 
     pub fn generation(&self) -> u64 {
@@ -330,7 +353,8 @@ impl Engine {
         );
         let said = self.nameless_file().ok();
         let stderr = said.as_ref().and_then(|f| f.try_clone().ok());
-        let spawned = Command::new("lualatex")
+        let spawned = self
+            .tool("lualatex")
             .args([
                 "--shell-escape",
                 "-synctex=-1",
@@ -354,7 +378,6 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr.map_or_else(Stdio::null, Stdio::from))
-            .process_group(self.process_group())
             .spawn();
         match spawned {
             Ok(child) => {

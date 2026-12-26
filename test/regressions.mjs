@@ -274,6 +274,26 @@ if (process.platform === "linux" && fs.existsSync("/dev/shm")) CASES.abandonedRu
   }
 };
 
+/** TeX may still be starting, before it has opened the server's event FIFO. */
+if (process.platform === "linux") CASES.killedDuringStartup = async () => {
+  const bin = new Folder({});
+  bin.write("lualatex", `#!/bin/sh\necho $$ > '${bin.path("pid")}'\nexec sleep 60\n`);
+  fs.chmodSync(bin.path("lualatex"), 0o755);
+  const p = new Preview({ "main.tex": tex("alpha") }, { env: { PATH: `${bin.dir}:${process.env.PATH}` } });
+  let pid, run;
+  try {
+    p.open("main.tex");
+    pid = Number(await until("TeX startup", () => fs.existsSync(bin.path("pid")) && fs.readFileSync(bin.path("pid"), "utf8").trim()));
+    run = p.runDir();
+    killWithHelpers(p.server);
+    await until("TeX exit", () => !alive(pid), 3000);
+  } finally {
+    if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+    if (run) fs.rmSync(run, { recursive: true, force: true });
+    bin.stop();
+  }
+};
+
 /** Even SIGKILL must not strand the preview's saved TeX processes. */
 async function killPreview(withHelpers) {
   const p = new Preview({ "main.tex": tex("alpha\\newpage bravo\\newpage charlie") });
