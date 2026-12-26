@@ -261,18 +261,14 @@ if (process.platform === "linux" && fs.existsSync("/dev/shm")) CASES.abandonedRu
   p.open("main.tex");
   await until("failed compile", () => p.viewer?.errors?.noPdf);
   const run = p.runDir();
-  try {
-    killWithHelpers(p.server);
-    await until("server exit", () => p.server.signalCode);
-    const next = new Preview({ "main.tex": tex("newpaper") });
-    next.open("main.tex");
-    await next.shows(null, "newpaper");
-    if (fs.existsSync(run)) throw new Error("abandoned run survived restart");
-    live.change("main.tex", tex("stilleditable"));
-    await live.shows(null, "stilleditable");
-  } finally {
-    fs.rmSync(run, { recursive: true, force: true });
-  }
+  killWithHelpers(p.server);
+  await until("server exit", () => p.server.signalCode);
+  const next = new Preview({ "main.tex": tex("newpaper") });
+  next.open("main.tex");
+  await next.shows(null, "newpaper");
+  if (fs.existsSync(run)) throw new Error("abandoned run survived restart");
+  live.change("main.tex", tex("stilleditable"));
+  await live.shows(null, "stilleditable");
 };
 
 /** TeX may still be starting, before it has opened the server's event FIFO. */
@@ -289,9 +285,14 @@ if (process.platform === "linux") CASES.killedDuringStartup = async () => {
     killWithHelpers(p.server);
     await until("TeX exit", () => !alive(pid), 3000);
   } finally {
-    if (run) fs.rmSync(run, { recursive: true, force: true });
     bin.stop();
   }
+  const next = new Preview({ "main.tex": tex("restart") });
+  next.open("main.tex");
+  await next.shows(null, "restart");
+  if (fs.existsSync(run)) throw new Error("abandoned startup survived restart");
+  const marker = path.join(path.dirname(run), "." + path.basename(run) + ".lock");
+  if (fs.existsSync(marker)) throw new Error("orphan run lock " + marker);
 };
 
 /** Even SIGKILL must not strand the preview's saved TeX processes. */
@@ -303,19 +304,15 @@ async function killPreview(withHelpers) {
   const run = p.runDir();
   const snapshots = fs.readdirSync(run).filter((f) => /^snap-\d+$/.test(f)).map((f) => Number(f.slice(5))).filter(alive);
   if (!snapshots.length) throw new Error("no live snapshots");
-  try {
-    if (withHelpers) killWithHelpers(p.server);
-    else p.server.kill("SIGKILL");
-    if (withHelpers) {
-      await until("snapshots to exit", () => !snapshots.some(alive), 5000);
-      const next = new Preview({ "main.tex": tex("restart") });
-      next.open("main.tex");
-      await next.shows(null, "restart");
-    }
-    await until("snapshots and run directory to disappear", () => !fs.existsSync(run) && !snapshots.some(alive), 5000);
-  } finally {
-    fs.rmSync(run, { recursive: true, force: true });
+  if (withHelpers) killWithHelpers(p.server);
+  else p.server.kill("SIGKILL");
+  if (withHelpers) {
+    await until("snapshots to exit", () => !snapshots.some(alive), 5000);
+    const next = new Preview({ "main.tex": tex("restart") });
+    next.open("main.tex");
+    await next.shows(null, "restart");
   }
+  await until("snapshots and run directory to disappear", () => !fs.existsSync(run) && !snapshots.some(alive), 5000);
 }
 
 CASES.killedServer = () => killPreview(false);
