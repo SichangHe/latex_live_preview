@@ -220,6 +220,17 @@ class Preview {
 
 const CASES = {};
 
+/** Emacs 29 can kill the server immediately after its shutdown reply. */
+CASES.shutdown = async () => {
+  const p = new Preview({ "main.tex": tex("alphaword") });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  const base = fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir();
+  const run = path.join(base, fs.readdirSync(base).find((d) => d.startsWith(`ltxp-${p.server.pid}-`)));
+  await p.request("shutdown", null);
+  if (fs.existsSync(run)) throw new Error("preview files still present after shutdown reply");
+};
+
 /** Sub-files reached through `..` or a symlink follow the editor buffer. */
 CASES.sibling = async () => {
   const p = new Preview({

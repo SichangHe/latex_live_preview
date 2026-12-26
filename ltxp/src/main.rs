@@ -1125,7 +1125,10 @@ impl Server {
                 }
                 self.send(json!({ "id": id, "result": result }));
             }
-            "shutdown" => self.send(json!({ "id": id, "result": null })),
+            "shutdown" => {
+                self.close_project();
+                self.send(json!({ "id": id, "result": null }));
+            }
             "exit" => self.quit(),
             "" => {}
             _ if !id.is_null() => self.send(json!({ "id": id, "error": { "code": -32601, "message": format!("unsupported: {method}") } })),
@@ -1144,11 +1147,15 @@ impl Server {
     }
 
     /// Kills all TeX processes and removes scratch files.
-    fn quit(&mut self) {
-        if let Some(p) = &mut self.project {
+    fn close_project(&mut self) {
+        if let Some(mut p) = self.project.take() {
             p.engine.close();
             let _ = std::fs::remove_dir_all(&p.run_dir);
         }
+    }
+
+    fn quit(&mut self) {
+        self.close_project();
         std::process::exit(0);
     }
 }
