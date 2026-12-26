@@ -139,6 +139,8 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
     - parked snapshots also poll the event FIFO while waiting for commands
         - if the server and both helpers die, the only reader disappears
         - parked snapshots exit without touching the run dir
+        - on macOS `poll` does not report this, so
+            there they stay until they are killed by hand (tried 2026-12-26)
     - on Linux, TeX and bibliography tools launched directly by
         ltxp request SIGKILL if their parent dies, including during startup
     - on Linux and macOS, startup locks a private per-user directory in
