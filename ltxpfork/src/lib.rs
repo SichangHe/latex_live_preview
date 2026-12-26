@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -278,10 +279,48 @@ unsafe extern "C" fn l_detach(l: *mut lua_State) -> c_int {
     1
 }
 
+/// The server alone reads the event FIFO. If even its cleanup helpers die,
+/// parked snapshots still see the reader disappear, and one removes the run.
+fn wait_for_command(fd: c_int) -> std::io::Result<bool> {
+    let Some(dir) = std::env::var_os("LTXP_RUN").map(PathBuf::from) else {
+        return Ok(true);
+    };
+    let events = dir.join("ev");
+    let pipe = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&events)?;
+    let mut fds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        },
+    ];
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if fds[1].revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+        if std::fs::remove_file(events).is_ok() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// `readline(fd)`: blocks reading one line from `fd`.
 unsafe extern "C" fn l_readline(l: *mut lua_State) -> c_int {
     unsafe {
         let fd = luaL_checkinteger(l, 1) as c_int;
+        if !matches!(wait_for_command(fd), Ok(true)) {
+            libc::_exit(0);
+        }
         let mut buf = Vec::new();
         let mut c = 0u8;
         while libc::read(fd, (&mut c as *mut u8).cast(), 1) == 1 && c != b'\n' {

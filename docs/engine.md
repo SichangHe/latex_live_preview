@@ -123,6 +123,9 @@ server (`ltxp/src/main.rs`): one actor thread owns all state
     - a shell outside that group holds its pipe open and waits for EOF
         from ltxp, then kills the group and removes the run dir even if
         ltxp itself died by SIGKILL
+    - parked snapshots also poll the event FIFO while waiting for commands
+        - if the server and both helpers die, the only reader disappears
+        - the snapshot that unlinks the FIFO removes the run dir
 - auto rerun after `done` when aux files changed vs seed,
     at most `MAX_AUTO_RERUNS` in a row
     - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this

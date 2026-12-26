@@ -242,7 +242,7 @@ CASES.replay = async () => {
 };
 
 /** Even SIGKILL must not strand the preview's saved TeX processes. */
-CASES.killedServer = async () => {
+async function killPreview(withHelpers) {
   const p = new Preview({ "main.tex": tex("alpha\\newpage bravo\\newpage charlie") });
   p.open("main.tex");
   await p.shows(null, "charlie");
@@ -250,14 +250,27 @@ CASES.killedServer = async () => {
   const run = p.runDir();
   const snapshots = fs.readdirSync(run).filter((f) => /^snap-\d+$/.test(f)).map((f) => Number(f.slice(5))).filter(alive);
   if (!snapshots.length) throw new Error("no live snapshots");
-  p.server.kill("SIGKILL");
   try {
+    if (withHelpers) {
+      const pid = p.server.pid;
+      const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(/\s+/).map(Number);
+      const helpers = children.filter((id) => ["cat", "sh"].includes(fs.readFileSync(`/proc/${id}/comm`, "utf8").trim()));
+      if (!helpers.length) throw new Error("no cleanup helpers");
+      for (const id of helpers) process.kill(id, "SIGSTOP");
+      p.server.kill("SIGKILL");
+      for (const id of helpers) process.kill(id, "SIGKILL");
+    } else {
+      p.server.kill("SIGKILL");
+    }
     await until("snapshots and run directory to disappear", () => !fs.existsSync(run) && !snapshots.some(alive), 5000);
   } finally {
     for (const pid of snapshots) if (alive(pid)) process.kill(pid, "SIGKILL");
     fs.rmSync(run, { recursive: true, force: true });
   }
-};
+}
+
+CASES.killedServer = () => killPreview(false);
+if (process.platform === "linux") CASES.killedHelpers = () => killPreview(true);
 
 /** Emacs 29 can kill the server immediately after its shutdown reply. */
 CASES.shutdown = async () => {
