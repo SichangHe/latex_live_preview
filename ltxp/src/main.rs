@@ -56,8 +56,9 @@ env: LTXP_PORT (viewer port, default random), LTXP_MAX_SNAPS (default 400)
 
 cost of a preview (measured on Linux with a plain 122-page text; packages and figures add to it):
   processes  about 1 sleeping lualatex per page, at most about LTXP_MAX_SNAPS, plus 2 helpers
-  memory     0.4 GB, plus 0.1 GB of files in /dev/shm; a 1-page paper takes 0.1 GB
-  CPU        1 core while LaTeX runs: 5 s to open, then 0.2 s for an edit near the end and 2 s
+  memory     0.4 GB, plus 0.1 GB of files in /dev/shm; a 1-page paper takes 0.1 GB,
+             a 460-page book took up to 3.6 GiB
+  CPU        1 to 2 cores while LaTeX runs: 5 s to open, then 0.2 s for an edit near the end and 2 s
              for one in the middle, since all later pages are redone; almost none when idle
   disk       hardly any writes; looks up the project's files every 0.3 s";
 
