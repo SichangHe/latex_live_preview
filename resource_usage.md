@@ -14,7 +14,8 @@ Read from the code 2026-12-23 at 8713e30, except where a measurement is named. L
 - 2026-12-26 ownership changes, read from code. Startup checks only the
     user's private run directory. A snapshot with an active clone checks
     for exit every 50 ms. Idle snapshots block on their FIFOs.
-- memory: about 4 MB per saved state of LaTeX, up to 400 of them (`LTXP_MAX_SNAPS`), so by estimate about 2 GB for a very long document, plus the PDFs in `/dev/shm`. No limit is set
+- memory: about 4 MB per saved state of LaTeX, up to 400 of them (`LTXP_MAX_SNAPS`), plus the PDFs in `/dev/shm`. No limit is set
+    - it can be more: a 460-page book took up to 3.6 GiB, and 2 cores for about 80 s until its references settled (measured earlier in ltxp_web, see its `resource_usage.md`)
 - measured 2026-12-27 on Oak (Linux) with the released 0.0.15, `ltxp FILE.tex`, no viewer open, plain text with only `amsmath`, 1 run each; memory is PSS of all processes. macOS was not measured
 
     | | 1 page | 122 pages |
