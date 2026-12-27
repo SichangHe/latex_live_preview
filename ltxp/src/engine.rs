@@ -121,6 +121,7 @@ fn guard_leads_its_own_group() -> std::io::Result<()> {
 }
 
 /// Runs TeX processes as `ltxp_core::sched::Scheduler` decides.
+/// Heavy: keeps about 1 sleeping process per page, about 4 MB each; see `resource_usage.md`.
 pub struct Engine {
     /// tells its events from those of engines before it
     pub id: u64,
@@ -407,6 +408,7 @@ impl Engine {
 
     /// Compiles from scratch, starting from the aux files in `seed_dir` if given. Existing
     /// snapshots stay usable until the new run replaces them.
+    /// Heavy: typesets the whole document on 1 core, in the background.
     pub fn cold(&mut self, seed_dir: Option<&Path>) {
         let seed = seed_dir.map(|d| (d.to_string_lossy().into_owned(), seed_sig(d)));
         let a = self.sched.cold(seed);
@@ -483,6 +485,8 @@ impl Engine {
 
     // 🧑 "This also needs to work for very long documents. So you need incremental change support."
     /// Recompiles after `file` changed from 1-based `line` on.
+    /// Costs 1 core, in the background, for all pages from the change to the end; a change
+    /// before the first snapshot costs as much as `cold`.
     pub fn edit(&mut self, file: &Path, line: usize) {
         let a = self.sched.edit(&file.to_path_buf(), line);
         self.act(a);

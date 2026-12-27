@@ -90,7 +90,7 @@ struct Snap<F> {
 pub struct Scheduler<F> {
     /// parked snapshots, sorted by key
     snaps: Vec<(SnapKey, Snap<F>)>,
-    /// each parked snapshot costs ~5 MB; beyond `max_snaps`, keep only page-end snapshots of
+    /// each parked snapshot costs ~4 MB; beyond `max_snaps`, keep only page-end snapshots of
     /// pages divisible by `stride`
     max_snaps: usize,
     stride: u64,

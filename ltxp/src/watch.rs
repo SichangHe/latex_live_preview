@@ -13,6 +13,7 @@ const MAX_DEPTH: usize = 4;
 
 /// Modification time and size of every non-hidden file under `root` passing `want`, and the marks
 /// of shared folders, whose time and size stay the same.
+/// Costs 1 metadata lookup per non-hidden entry, in at most `MAX_DIRS` folders; reads no content.
 fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u64)> {
     let mut files = HashMap::new();
     let mark = (SystemTime::UNIX_EPOCH, 0);
@@ -61,6 +62,7 @@ fn scan(root: &Path, want: fn(&Path) -> bool) -> HashMap<PathBuf, (SystemTime, u
 /// Sends `Msg::Fs(path)` for each file under `root` passing `want` that appears, changes or goes,
 /// for the mark of each shared folder there or above, also those that exist already,
 /// and for each changing file received on `extra` (inputs outside `root`, e.g. `../x.tex`).
+/// Runs a `scan` every `POLL` for as long as the preview lives.
 pub fn spawn(root: PathBuf, want: fn(&Path) -> bool, extra: Receiver<PathBuf>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
         let mut extras: Vec<PathBuf> = vec![];

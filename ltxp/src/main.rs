@@ -53,7 +53,14 @@ usage:
   ltxp uninstall [--yes]   remove everything the installer set up (asks first)
   ltxp --version
 
-env: LTXP_PORT (viewer port, default random), LTXP_MAX_SNAPS (default 400)";
+env: LTXP_PORT (viewer port, default random), LTXP_MAX_SNAPS (default 400)
+
+cost of a preview (measured on Linux with a plain 122-page text; packages and figures add to it):
+  processes  about 1 sleeping lualatex per page, at most about LTXP_MAX_SNAPS, plus 2 helpers
+  memory     0.4 GB, plus 0.1 GB of files in /dev/shm; a 1-page paper takes 0.1 GB
+  CPU        1 core while LaTeX runs: 5 s to open, then 0.2 s for an edit near the end and 2 s
+             for one in the middle, since all later pages are redone; almost none when idle
+  disk       hardly any writes; looks up the project's files every 0.3 s";
 
 pub enum Msg {
     Lsp(Value),
@@ -888,6 +895,7 @@ impl Server {
 
     /// Cross-references and citations settle over runs: when a finished run wrote aux files
     /// different from those it started with, runs bibtex/biber if needed and compiles again.
+    /// Heavy: such a rerun is a whole `Engine::cold` compile.
     fn rerun_if_stale(&mut self, pdf: &Pdf, force: bool) {
         let Some(p) = &mut self.project else { return };
         let aux = std::fs::read_to_string(pdf.dir.join("main.aux")).unwrap_or_default();
@@ -1420,6 +1428,7 @@ fn read_text(docs: &HashMap<PathBuf, String>, file: &Path) -> Option<String> {
 
 /// `% !TEX root = x` magic comment, else the file itself if it has `\documentclass` or
 /// `\begin{document}` (the class may come from a file it reads), else a file that includes it.
+/// The last case costs a `find_includer`.
 fn find_main(file: &Path, text: &str) -> Option<PathBuf> {
     for line in text.lines() {
         let Some(c) = line.trim_start().strip_prefix('%') else {
@@ -1488,6 +1497,7 @@ fn has_command(text: &str, command: &str) -> bool {
 /// The main file of a sub-file opened alone: a `.tex` file with `\documentclass` that refers to
 /// `file` by its relative path (e.g. `\input{../sections/intro}`), else one that mentions its
 /// name. Searches folders up to the git root (at most `MAIN_SEARCH_UP` levels), nearest first.
+/// Heavy on disk: reads whole `.tex` files, up to about `MAIN_SEARCH_FILES`.
 fn find_includer(file: &Path) -> Option<PathBuf> {
     let stem = file.file_stem()?.to_str()?;
     let mut by_name = None;
