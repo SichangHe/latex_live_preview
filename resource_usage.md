@@ -1,7 +1,7 @@
 # Resource usage
 (authored by agents)
 
-Read from the code 2026-12-23 at 8713e30; nothing was measured for this check. LaTeX itself, its packages and the browser were not checked.
+Read from the code 2026-12-23 at 8713e30, except where a measurement is named. LaTeX itself, its packages and the browser were not checked.
 
 - disk: hardly any writing. TeX's output, the previewed PDF and unsaved text go to `/dev/shm` (memory); without `/dev/shm`, as on macOS, to the temporary folder on disk
     - output of older runs is deleted every 10 s, everything on exit
@@ -14,5 +14,16 @@ Read from the code 2026-12-23 at 8713e30; nothing was measured for this check. L
 - 2026-12-26 ownership changes, read from code. Startup checks only the
     user's private run directory. A snapshot with an active clone checks
     for exit every 50 ms. Idle snapshots block on their FIFOs.
-- memory: about 5 MB per saved state of LaTeX, up to 400 of them (`LTXP_MAX_SNAPS`), so about 2 GB for a very long document, plus the PDFs in `/dev/shm`. No limit is set
+- memory: about 4 MB per saved state of LaTeX, up to 400 of them (`LTXP_MAX_SNAPS`), so by estimate about 2 GB for a very long document, plus the PDFs in `/dev/shm`. No limit is set
+- measured 2026-12-27 on Oak (Linux) with the released 0.0.15, `ltxp FILE.tex`, no viewer open, plain text with only `amsmath`, 1 run each; memory is PSS of all processes. macOS was not measured
+
+    | | 1 page | 122 pages |
+    |---|---|---|
+    | saved LaTeX processes | 2 | 123 |
+    | memory | 0.09 GB | 0.43 GB |
+    | files in `/dev/shm` | 0 | 73 MB |
+    | CPU to open (2 full runs) | 1.0 s | 5.5 s |
+    | CPU for an edit in the middle | 1.0 s | 1.8 s |
+    | CPU for an edit near the end | | 0.15 s |
+    | CPU when idle, per 10 s | 0.005 s | 0.012 s |
 - network: only this computer (127.0.0.1)

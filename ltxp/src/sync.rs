@@ -21,6 +21,7 @@ const MIN_FIT: f64 = 0.8;
 const MIN_FAR_FIT: f64 = 0.5;
 
 /// Runs `synctex` and splits its output into records, each starting at an `Output:` line.
+/// Blocks on a new process that reads the document's whole SyncTeX file.
 fn synctex(args: &[&str]) -> Vec<Vec<(String, String)>> {
     let Ok(out) = Command::new("synctex").args(args).output() else {
         return vec![];
