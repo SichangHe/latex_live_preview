@@ -53,6 +53,7 @@ fn steps() -> Vec<Step> {
     if manifest.is_empty() {
         steps.extend(unrecorded_edits());
     }
+    steps.extend(pasted_nvim_lines());
     steps.push(Step::Path(data));
     // Copies an older installer put into Neovim's own package directory.
     steps.push(Step::Path(home().join(".local/share/nvim/site/pack/ltxp")));
@@ -65,11 +66,59 @@ fn steps() -> Vec<Step> {
     steps
 }
 
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from)
+}
+
+fn nvim_init() -> PathBuf {
+    let app = std::env::var_os("NVIM_APPNAME").unwrap_or_else(|| "nvim".into());
+    config_dir().join(app).join("init.lua")
+}
+
+/// The 2 lines that the installer tells people without a plugin manager to put into Neovim's
+/// `init.lua`, if still as printed; without ltxp they are an error at every start.
+fn pasted_nvim_lines() -> Vec<Step> {
+    let init = nvim_init();
+    let text = std::fs::read_to_string(&init).unwrap_or_default();
+    let ours = |l: &&str| {
+        let l = l.trim();
+        let path = l
+            .strip_prefix("require(\"ltxp\").setup({ cmd = { vim.fn.expand(\"")
+            .and_then(|r| r.strip_suffix("\") } })"));
+        l == "vim.opt.rtp:append(vim.fn.expand(\"~/.local/share/ltxp/nvim\"))"
+            || path.is_some_and(|p| !p.contains('"'))
+    };
+    text.lines()
+        .filter(ours)
+        .map(|l| Step::Line(init.clone(), l.to_string()))
+        .collect()
+}
+
+/// Tells which lines of `init.lua` still load ltxp, e.g. ones the user changed.
+fn report_nvim_leftovers() {
+    let init = nvim_init();
+    let text = std::fs::read_to_string(&init).unwrap_or_default();
+    for (i, l) in text.lines().enumerate() {
+        let code = !l.trim_start().starts_with("--");
+        if code
+            && ["\"ltxp\"", "'ltxp'", "share/ltxp"]
+                .iter()
+                .any(|w| l.contains(w))
+        {
+            println!(
+                "ltxp: remove this yourself, or Neovim may show an error: {}:{}: {}",
+                init.display(),
+                i + 1,
+                l.trim()
+            );
+        }
+    }
+}
+
 /// Edits by installers from before the manifest: generated lazy.nvim specs under the Neovim
 /// config, the Emacs loader line in the usual init files, and the VS Code/VSCodium extension.
 fn unrecorded_edits() -> Vec<Step> {
-    let config =
-        std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from);
+    let config = config_dir();
     let mut out = vec![];
     let mut stack = vec![(config.join("nvim/lua"), 0)];
     while let Some((dir, depth)) = stack.pop() {
@@ -178,6 +227,7 @@ pub fn uninstall(yes: bool) -> i32 {
             code = 1;
         }
     }
+    report_nvim_leftovers();
     println!("ltxp: removed. Restart your editors.");
     code
 }

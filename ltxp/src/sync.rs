@@ -2,7 +2,7 @@
 //! The matching itself is in `ltxp_core::text`, shared with the browser viewer.
 pub use ltxp_core::text::{
     ANCHOR_DIST, MIN_MATCH, Macros, anchored_split, byte2pos, collect_macros, line_starts,
-    pos2byte, source_letters,
+    pos2byte, source_letters, unique_split,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -107,15 +107,22 @@ pub fn inverse(
             .collect();
     }
     let first = cands.first()?.clone();
-    let mut best: Option<(usize, PathBuf, usize, usize)> = None;
-    for (file, line) in cands {
+    let mut best: Option<(Fit, PathBuf, usize, usize)> = None;
+    for (i, (file, line)) in cands.into_iter().enumerate() {
         let Some(text) = read_text(&file) else {
             continue;
         };
-        if let Some((score, l, col)) = match_in(c, &text, line)
-            && best.as_ref().is_none_or(|b| score > b.0)
+        let Some((mut fit, l, col)) = match_in(c, &text, line) else {
+            continue;
+        };
+        // few letters only count as the spot in the file SyncTeX names for the click itself
+        if let Fit::Unique(score) = fit
+            && i > 0
         {
-            best = Some((score, file, l, col));
+            fit = Fit::Nearby(score);
+        }
+        if best.as_ref().is_none_or(|b| fit > b.0) {
+            best = Some((fit, file, l, col));
         }
     }
     match best {
@@ -125,10 +132,21 @@ pub fn inverse(
     }
 }
 
+/// How well a spot matches the click; later variants are better, then more letters.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Fit {
+    /// only text some letters away from the click matches
+    Nearby(usize),
+    /// few letters right at the click match, but nowhere else near SyncTeX's line as well
+    Unique(usize),
+    /// at least `MIN_MATCH` letters right at the click match
+    Exact(usize),
+}
+
 /// The spot in `text` best matching the click's letters, near 0-based `line` (anchoring on
 /// nearby text if the spot itself has no match), else anywhere in the file if that fits much
-/// better. Returns (score, line, UTF-16 column), or None without a confident match.
-fn match_in(c: &Click, text: &str, line: usize) -> Option<(usize, usize, usize)> {
+/// better. Returns (fit, line, UTF-16 column), or None without a confident match.
+fn match_in(c: &Click, text: &str, line: usize) -> Option<(Fit, usize, usize)> {
     let starts = line_starts(text);
     let line = line.min(starts.len() - 1);
     let want = c.before.len() + c.after.len();
@@ -139,8 +157,23 @@ fn match_in(c: &Click, text: &str, line: usize) -> Option<(usize, usize, usize)>
             .iter()
             .position(|&i| lo + i >= starts[line])
             .unwrap_or(idx.len());
-        let (pos, score, _) =
+        let (mut pos, mut score, skipped) =
             anchored_split(&hay, &c.before, &c.after, prefer, need, skip, ANCHOR_DIST);
+        let mut fit = (score >= need).then_some(if skipped == 0 {
+            Fit::Exact(score)
+        } else {
+            Fit::Nearby(score)
+        });
+        if skip > 0
+            && !matches!(fit, Some(Fit::Exact(_)))
+            && let Some(u) = unique_split(&hay, &c.before, &c.after)
+            // else the clicked word is one LaTeX printed, like `Theorem 3`, and the match is the
+            // same word elsewhere
+            && (fit.is_none() || u.0.abs_diff(pos) <= skipped)
+        {
+            (pos, score) = u;
+            fit = Some(Fit::Unique(score));
+        }
         let off = idx
             .get(pos)
             .map(|i| lo + i)
@@ -149,7 +182,7 @@ fn match_in(c: &Click, text: &str, line: usize) -> Option<(usize, usize, usize)>
                 let last = lo + idx.last()?;
                 Some(last + text[last..].chars().next().map_or(0, char::len_utf8))
             });
-        (score, off)
+        (score, fit, off)
     };
     let hi = starts
         .get(line + WINDOW_LINES + 1)
@@ -158,14 +191,14 @@ fn match_in(c: &Click, text: &str, line: usize) -> Option<(usize, usize, usize)>
     let mut m = near(starts[line.saturating_sub(WINDOW_LINES)], hi, ANCHOR_SKIP);
     if (m.0 as f64) < MIN_FIT * want as f64 {
         let all = near(0, text.len(), 0);
-        if all.0 > m.0 && all.0 as f64 >= MIN_FAR_FIT * want as f64 && all.0 >= need {
+        if all.0 > m.0 && all.0 as f64 >= MIN_FAR_FIT * want as f64 && all.1.is_some() {
             m = all;
         }
     }
     match m {
-        (score, Some(off)) if score >= need => {
+        (_, Some(fit), Some(off)) => {
             let (l, col) = byte2pos(text, &starts, off);
-            Some((score, l, col))
+            Some((fit, l, col))
         }
         _ => None,
     }

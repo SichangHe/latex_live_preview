@@ -65,7 +65,7 @@ if (process.env.LTXP_E2E_DEBUG) {
   page.on("console", (m) => m.type() === "error" || m.type() === "warning" ? console.log("CONSOLE", m.text()) : null);
 }
 await page.goto(url);
-await page.waitForFunction(() => document.getElementById("status").textContent.includes("done"), null, { timeout: 60000 });
+await page.waitForFunction(() => document.getElementById("status").textContent === "up to date", null, { timeout: 60000 });
 const lines = fs.readFileSync(texFile, "utf8").split("\n");
 if (startWord) {
   const opened = await page.waitForFunction((w) => {

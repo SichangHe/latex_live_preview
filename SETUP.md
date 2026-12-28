@@ -28,7 +28,17 @@ ltxp compiles with LuaLaTeX from a local TeX Live.
     ```
     Open a new terminal afterwards so `/Library/TeX/texbin` is on your PATH. BasicTeX lacks many packages; install missing ones with `sudo tlmgr install NAME` when LaTeX reports them.
 - **Debian/Ubuntu**: `sudo apt install texlive-full` (everything, ~5 GB), or `sudo apt install texlive-latex-extra texlive-luatex texlive-bibtex-extra biber latexmk` for a smaller set.
-- **Other Linux**: your distribution's TeX Live packages, or the [TeX Live installer](https://www.tug.org/texlive/quickinstall.html).
+- **Other Linux**, or no root access: this puts a small TeX Live (under 1 GB, a few minutes) into `~/texlive`:
+    ```sh
+    cd "$(mktemp -d)"
+    curl -fL https://mirror.ctan.org/systems/texlive/tlnet/install-tl-unx.tar.gz | tar xz --strip-components=1
+    perl ./install-tl --no-interaction --scheme=small --no-doc-install --no-src-install --texdir="$HOME/texlive"
+    ```
+    Then add its programs to your PATH: run this line now, and add it to your shell's startup file (`~/.zshrc` or `~/.bashrc`):
+    ```sh
+    export PATH="$(echo "$HOME"/texlive/bin/*):$PATH"
+    ```
+    Then run `tlmgr install latexmk`. When LaTeX reports a missing package, run `tlmgr install NAME`. For everything (over 7 GB, may take hours), use `--scheme=full`.
 
 **Check**: `lualatex --version`, `synctex help` and `latexmk --version` each print something.
 

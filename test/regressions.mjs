@@ -628,6 +628,73 @@ CASES.clickAfterAccent = async () => {
   if (l !== 2 || character !== line.length) throw new Error(`jumped to ${l}:${character}`);
 };
 
+/** A click on a short text next to an `\\input` goes to the word clicked, not into the other file. */
+CASES.clickShortText = async () => {
+  for (const gap of ["", "\n"]) {
+    const p = new Preview({
+      "main.tex": tex(`Main words.\n${gap}\\input{sections/intro}`),
+      "sections/intro.tex": "\\section{Introword}\nSubfile text.\n\nInline $x+y=z$ tail.\n",
+    });
+    p.open("main.tex");
+    await p.shows(null, "Subfile");
+    await p.settled();
+    const rest = "1introwordsubfiletextinlinexyztail1";
+    for (const [x, before, after, want] of [
+      [155, "", `mainwords${rest}`, 0],
+      [180, "main", `words${rest}`, 5],
+      [180, "mainwo", `rds${rest}`, 7],
+    ]) {
+      p.messages.length = 0;
+      const click = { url: p.viewer.done.url, page: 1, x, y: 131, before, after };
+      await new Promise((r) => http.request(new URL("/click", p.viewer.url), { method: "POST" }, (res) => res.resume().on("end", r)).end(JSON.stringify(click)));
+      const { params } = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection));
+      const { line, character } = params.selection.start;
+      if (!params.uri.endsWith("/main.tex") || line !== 2 || character !== want) throw new Error(`${before}|: jumped to ${params.uri}:${line}:${character}`);
+    }
+  }
+};
+
+/** A click on a word that LaTeX printed does not go to the same word elsewhere. */
+CASES.clickPrintedLabel = async () => {
+  const p = new Preview({ "main.tex": tex("The next theorem is our main tool in the argument below.\n\\begin{theorem}\nEvery bounded monotone sequence converges to a limit.\n\\end{theorem}", "\\newtheorem{theorem}{Theorem}\n") });
+  p.open("main.tex");
+  await p.shows(null, "monotone");
+  await p.settled();
+  const click = { url: p.viewer.done.url, page: 1, x: 150, y: 150, before: "thenexttheoremisourmaintoolintheargumentbelowthe", after: "orem1everyboundedmonotonesequenceconvergestoalimit1" };
+  await new Promise((r) => http.request(new URL("/click", p.viewer.url), { method: "POST" }, (res) => res.resume().on("end", r)).end(JSON.stringify(click)));
+  const { params } = await until("the editor to jump", () => p.messages.find((m) => m.method === "window/showDocument" && m.params.selection));
+  const { line, character } = params.selection.start;
+  if (line === 3 && character < 50) throw new Error(`jumped to ${line}:${character}`);
+};
+
+/** An unknown command is named, also when it comes from a macro. */
+CASES.namesUnknownCommand = async () => {
+  const p = new Preview({ "main.tex": tex("Some text \\nosuchmacro and more. \\foo", "\\newcommand\\foo{x \\alsomissing y}\n") });
+  p.open("main.tex");
+  await p.shows(null, "Some text");
+  const { messages } = await until("errors", () => p.viewer.errors?.messages.length === 2 && p.viewer.errors);
+  for (const [i, name] of ["nosuchmacro", "alsomissing"].entries()) {
+    if (!messages[i].endsWith(`Undefined control sequence: \\${name}`)) throw new Error(JSON.stringify(messages));
+  }
+};
+
+/** `ltxp uninstall` takes the lines for people without a plugin manager out of `init.lua`. */
+CASES.uninstallNvimLines = async () => {
+  const lines = 'vim.opt.rtp:append(vim.fn.expand("~/.local/share/ltxp/nvim"))\nrequire("ltxp").setup({ cmd = { vim.fn.expand("~/.local/bin/ltxp") } })\n';
+  const home = new Folder({ ".config/nvim/init.lua": `vim.o.number = true\n${lines}vim.o.wrap = false\nrequire("ltxp").setup({}); other()\n` });
+  try {
+    const bin = home.path(".local/bin/ltxp");
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.copyFileSync(BIN, bin);
+    // no PATH, so that it cannot find the real VS Code
+    const r = spawnSync(bin, ["uninstall", "--yes"], { env: { HOME: home.dir }, encoding: "utf8" });
+    const left = fs.readFileSync(home.path(".config/nvim/init.lua"), "utf8");
+    if (r.status !== 0 || left !== "vim.o.number = true\nvim.o.wrap = false\nrequire(\"ltxp\").setup({}); other()\n" || !r.stdout.includes("init.lua:3: require")) throw new Error(`${r.stdout}${r.stderr}${left}`);
+  } finally {
+    home.stop();
+  }
+};
+
 /** A clone that cannot get its own output files does not write into its snapshot's. */
 CASES.detachFailure = async () => {
   const p = new Preview({ "main.tex": tex("alphaword") });

@@ -603,7 +603,7 @@ impl Server {
         }
         let errors = log_errors(&pdf.dir.join("main.log"));
         let no_pdf = !pdf.dir.join("main.pdf").is_file();
-        p.errors = json!({ "type": "errors", "messages": errors, "noPdf": no_pdf });
+        p.errors = json!({ "type": "errors", "messages": errors, "noPdf": no_pdf, "stopped": no_pdf.then_some(pdf.generation) });
         p.broadcast(&p.errors.clone());
         if no_pdf {
             let first = errors.first().map_or("see the log", String::as_str);
@@ -691,8 +691,8 @@ impl Server {
         let log = std::fs::read(dir.join("main.log")).unwrap_or_default();
         let mut by_file: HashMap<PathBuf, Vec<Value>> =
             p.diagnosed.drain().map(|f| (f, vec![])).collect();
-        for line in String::from_utf8_lossy(&log).lines() {
-            let Some((file, l, msg)) = parse_error(line) else {
+        for line in named_errors(&String::from_utf8_lossy(&log)) {
+            let Some((file, l, msg)) = parse_error(&line) else {
                 continue;
             };
             let file = p.root.join(file).components().collect::<PathBuf>();
@@ -850,7 +850,7 @@ impl Server {
                 "LaTeX stopped unexpectedly (crashed or was killed); edit to compile again".into()
             }
         };
-        p.errors = json!({ "type": "errors", "messages": [msg], "noPdf": p.done.is_none() });
+        p.errors = json!({ "type": "errors", "messages": [msg], "noPdf": p.done.is_none(), "stopped": p.engine.generation() });
         p.broadcast(&p.errors.clone());
         self.show_message(1, &format!("ltxp: {msg}"));
         self.apply_deferred();
@@ -1366,14 +1366,33 @@ fn copy_log(dir: &Path) -> Option<PathBuf> {
 /// The first few error messages in a TeX log: `FILE:LINE: MESSAGE` or `! MESSAGE` lines.
 fn log_errors(log: &Path) -> Vec<String> {
     let log = std::fs::read(log).unwrap_or_default();
-    String::from_utf8_lossy(&log)
-        .lines()
-        .filter_map(|l| match parse_error(l) {
+    named_errors(&String::from_utf8_lossy(&log))
+        .filter_map(|l| match parse_error(&l) {
             Some((file, line, msg)) => Some(format!("{file}:{line}: {msg}")),
             None => l.strip_prefix("! ").map(str::to_string),
         })
         .take(5)
         .collect()
+}
+
+/// The lines of a TeX log, with the unknown command added to `Undefined control sequence.`. TeX
+/// shows it at the end of the next line, as in `l.3 some text \nosuchmacro`.
+fn named_errors(log: &str) -> impl Iterator<Item = String> {
+    let mut lines = log.lines().peekable();
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let Some(head) = line.strip_suffix("Undefined control sequence.") else {
+            return Some(line.to_string());
+        };
+        let name = lines.peek().and_then(|l| {
+            let name = &l[l.rfind('\\')?..];
+            (!name.trim_end().contains(' ')).then(|| name.trim_end())
+        });
+        Some(name.map_or_else(
+            || line.to_string(),
+            |n| format!("{head}Undefined control sequence: {n}"),
+        ))
+    })
 }
 
 /// `FILE:LINE: MESSAGE` from a `-file-line-error` log line.
