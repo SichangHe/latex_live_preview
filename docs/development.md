@@ -7,8 +7,15 @@ build: see "Build from source" in `reference.md`
     build first with `cargo build --release`
     - `e2e.mjs`: Neovim + `ltxp` + Chromium; typing latency, click and
         cursor accuracy
+        - `LTXP_CHROME`: path of Chrome; it runs `target/release/ltxp`
+        - `LTXP_E2E_MATH=1 node test/e2e.mjs test/math/main.tex`: clicks in
+            formulas; run it after any change to click matching
     - `regressions.mjs [CASE...]`: one case per fixed bug, on
         the real server and LuaLaTeX (needs `pdftotext`, `nvim`)
+        - one after another they take about 6 min; to go faster,
+            give several runs different cases: 5 at once took 3 min on 6 cores
+        - `LTXP_BIN` picks another binary, to check that
+            a new case fails with the old release
     - `equivalence.mjs DIR MAIN [EDIT]`: preview equals
         `latexmk -lualatex -f`, initially and after edits/errors
         - `LTXP_TEST_DISK=1`: no editor; edits on disk, plus a `.bib` change
@@ -39,6 +46,9 @@ build: see "Build from source" in `reference.md`
     - Linux: simulation test, Verus proofs
     - macOS: clippy, equivalence in editor and disk modes;
         installs the latest release and compiles
+- to release: same version in `Cargo.toml`, `Cargo.lock`,
+    `editors/emacs/ltxp.el` and `editors/vscode/package.json`; push, wait for
+    CI, then push the tag and write the release notes
 - release: `.github/workflows/release.yml` builds Linux and macOS (x86_64,
     aarch64) tarballs and `ltxp.vsix` on `v*` tags; `install.sh`
     installs the latest and sets up chosen editors

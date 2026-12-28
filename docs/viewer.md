@@ -66,3 +66,9 @@ opening at the cursor: the server keeps the last `ltxp/cursor` and
 reveals it when a viewer connects and on the first done PDF;
 the editor plugins send the cursor when the preview starts;
 the viewer replays a reveal that arrived before its first PDF loaded
+
+status in the corner: follows the PDFs in use, not the last one loaded, since
+loads finish out of order
+- "stopped by an error": the `errors` message carries `stopped`,
+    the generation that crashed or ended without a PDF; a newer one clears it
+- a finished run with LaTeX errors says "up to date", beside the error box
