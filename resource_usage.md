@@ -17,6 +17,7 @@ Read from the code 2026-12-23 at 8713e30, except where a measurement is named. L
 - memory: about 4 MB per saved state of LaTeX, up to 400 of them (`LTXP_MAX_SNAPS`), plus the PDFs in `/dev/shm`. No limit is set
     - it can be more: a 460-page book took up to 3.6 GiB, and 2 cores for about 80 s until its references settled (measured earlier in ltxp_web, see its `resource_usage.md`)
 - measured 2026-12-27 on Oak (Linux) with the released 0.0.15, `ltxp FILE.tex`, no viewer open, plain text with only `amsmath`, 1 run each; memory is PSS of all processes. macOS was not measured
+    - to measure again: run ltxp in its own `systemd-run --user --scope` and read that cgroup's `cgroup.procs`, `cpu.stat` and `memory.stat`. The saved LaTeX processes detach from ltxp, so walking its child processes misses them
 
     | | 1 page | 122 pages |
     |---|---|---|
