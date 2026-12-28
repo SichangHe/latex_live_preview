@@ -108,6 +108,7 @@ Templates written for pdfLaTeX only (rare; e.g. using `\pdfpagewidth` directly) 
     ```sh
     teamtypev join CODE
     ```
+    **Share only with people you trust**: what they type is compiled by your preview at once, and LaTeX can run any program on your computer.
 4. Everyone opens files from their shared folder in their editor, and starts their own preview (step 3).
 5. Git: the sharer keeps the repository. Collaborators run `teamtypev git status`, `teamtypev git add FILE` and `teamtypev git commit -m "MESSAGE"`, which run in the sharer's repository. Alternatively, they run `source .teamtypev/activate` before starting their editor and then use plain `git`.
 
