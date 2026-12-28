@@ -41,7 +41,7 @@ limits
 - math: rendered glyphs rarely match source letters; falls back to the line
 - uses the PDF that was clicked; if its dir was GC'd, the latest done PDF
 
-confidence (since v0.0.9)
+confidence
 - a match needs ≥ `MIN_MATCH` (12) agreeing letters;
     weaker matches were chance hits on common words and
     made the marker jump around
