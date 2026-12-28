@@ -4,7 +4,7 @@
 Write LaTeX in your own editor and watch the PDF update in your browser as you type.
 
 - **Fast**: the PDF usually updates within half a second, even in long documents.
-- **Exact jumps**: click a word in the PDF and your editor's cursor lands on that character (inside math, on that line). Move the cursor and the PDF marks the spot.
+- **Exact jumps**: click a word in the PDF and your editor's cursor lands on that character (inside math, it may be only close). Move the cursor and the PDF marks the spot.
 - **Local**: your files stay on your computer, compiled by your own TeX Live.
 - **Your editor**: Neovim, VS Code, VSCodium, Emacs, or any other: then the PDF updates when you save.
 

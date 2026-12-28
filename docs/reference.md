@@ -60,7 +60,11 @@ with arguments `[uri, position]`, or the notification `ltxp/cursor`.
 recompiles when files change on disk, like `latexmk -pvc`.
 Clicks print `file:line:column`.
 
-## Viewer keys
+## Viewer
+
+The top right corner says "updating" while
+the pages after your edit are still being typeset, then "up to date", or
+"stopped by an error" if LaTeX gave no complete PDF.
 
 - `+`, `-`, `0`: zoom
 - Alt+Left, Backspace, `[` or the mouse's back button: back to where
@@ -83,7 +87,8 @@ Clicks print `file:line:column`.
 - `--shell-escape` is always on, so a document can run any program as you.
 - VS Code and Emacs preview one paper at a time per window or project, and
     ask before switching to another. Neovim previews several.
-- A click inside math goes to the start of the source line.
+- A click inside math often lands on the exact symbol, but
+    may land beside it or at the start of the line.
 
 ## Installer options
 

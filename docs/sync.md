@@ -38,13 +38,22 @@ forward (cursor → viewer), `forward`
 
 limits
 - text without letters (pure symbols, figures) maps to the SyncTeX line start
-- math: rendered glyphs rarely match source letters; falls back to the line
+- math: rendered glyphs often do not match source letters; then
+    the nearest text or the line
 - uses the PDF that was clicked; if its dir was GC'd, the latest done PDF
 
 confidence
 - a match needs ≥ `MIN_MATCH` (12) agreeing letters;
     weaker matches were chance hits on common words and
     made the marker jump around
+    - clicks also accept 5 to 11 letters right at the spot, if
+        no other place in the ±6 lines matches as well:
+        a short paragraph before a heading or an `\input`
+        - it beats a longer match some letters away in another file, but
+            only in the file SyncTeX names for the click itself
+        - in the same file it must lie next to that longer match; else
+            the word is one LaTeX printed, e.g.
+            "Theorem 3", and also occurs nearby
 - forward: SyncTeX's records (often many, scattered, sometimes on
     the wrong page) only order the search: their pages ±1 first, then
     all pages; pdf.js text per page is cached

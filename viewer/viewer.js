@@ -101,6 +101,16 @@ async function renderPage(i) {
   p.zoom = z;
 }
 
+/** Loads can finish out of order, so this follows the PDFs in use, not the last one loaded. */
+let stoppedGen = 0; // generation that ended without a complete PDF, or 0
+function showStatus() {
+  const { done, partial } = docs;
+  const updating = partial && !(done?.gen >= partial.gen);
+  const stopped = stoppedGen > 0 && stoppedGen >= Math.max(done?.gen ?? 0, partial?.gen ?? 0);
+  statusEl.textContent = stopped ? "stopped by an error" : updating ? "updating" : done ? "up to date" : "connected";
+  statusEl.title = updating && !stopped ? "The pages after your edit are still being typeset" : "";
+}
+
 async function load(msg) {
   viewer.message(msg.gen, msg.firstChanged);
   const doc = await pdfjs.getDocument({ url: msg.url, isEvalSupported: false, worker }).promise.catch(() => null);
@@ -120,7 +130,7 @@ async function load(msg) {
   if (markerPage === null && lastReveal) reveal(lastReveal);
   await renderVisible();
   old?.doc.destroy();
-  statusEl.textContent = `gen ${msg.gen} ${msg.kind}`;
+  showStatus();
 }
 
 // 🧑 "We need a way to skip backwards, in the PDF."
@@ -349,7 +359,9 @@ async function reveal(msg, scroll = true) {
 }
 
 /** Shows the last finished run's LaTeX errors above the pages; hidden when there are none. */
-function showErrors({ messages, noPdf }) {
+function showErrors({ messages, noPdf, stopped }) {
+  stoppedGen = stopped ?? 0;
+  showStatus();
   const el = document.getElementById("errors");
   const head = noPdf ? "LaTeX produced no PDF." : "LaTeX reported errors; the preview may be incomplete.";
   el.textContent = messages.length || noPdf ? [head, ...messages].join("\n") : "";
@@ -411,7 +423,7 @@ function connect() {
       return reloadInPlace();
     }
     connectedOnce = true;
-    statusEl.textContent = "connected";
+    showStatus();
   };
   es.onerror = () => {
     statusEl.textContent = "disconnected";

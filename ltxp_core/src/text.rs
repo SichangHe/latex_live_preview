@@ -8,6 +8,10 @@ pub const MIN_MATCH: usize = 12;
 /// SyncTeX points: about three lines of text.
 pub const ANCHOR_DIST: usize = 250;
 
+/// Fewest letters to trust a match right at the spot when no other place in the searched text
+/// matches as well, e.g. a short paragraph before a heading or an `\input`.
+pub const MIN_UNIQUE: usize = 5;
+
 /// Commands whose braced argument is not printed as text (keys, labels, paths, environment
 /// names). Commands named `*cite*` or `*ref` are treated the same.
 const HIDDEN_ARG: [&str; 15] = [
@@ -358,6 +362,26 @@ pub fn best_split(hay: &[char], before: &[char], after: &[char], prefer: usize) 
 }
 
 } // verus!
+
+/// The position in `hay` whose letters match `before` and `after` best, with its score, if at
+/// least `MIN_UNIQUE` letters match and no other position matches as well.
+pub fn unique_split(hay: &[char], before: &[char], after: &[char]) -> Option<(usize, usize)> {
+    let score = |p: usize| {
+        let same = |(a, b): &(&char, &char)| a == b;
+        let back = hay[..p].iter().rev().zip(before.iter().rev());
+        back.take_while(same).count() + hay[p..].iter().zip(after).take_while(same).count()
+    };
+    let (mut best, mut unique) = ((0, 0), false);
+    for p in 0..=hay.len() {
+        let s = score(p);
+        if s > best.1 {
+            (best, unique) = ((p, s), true);
+        } else if s == best.1 {
+            unique = false;
+        }
+    }
+    (unique && best.1 >= MIN_UNIQUE).then_some(best)
+}
 
 /// Like `best_split`, but when the letters right at the spot have no match in `hay` (math,
 /// symbols, figures), looks backward and forward for the nearest text that does: skips up to
