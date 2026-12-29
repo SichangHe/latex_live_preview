@@ -295,10 +295,10 @@ let markerPage = null;
 let scrollPending = false;
 
 function reveal(msg) {
-  const found = !scrollPending && lastReveal?.before === msg.before && lastReveal.after === msg.after;
+  const found = !scrollPending && lastReveal?.id === msg.id;
   lastReveal = msg;
   // The user may have scrolled away since the spot was found.
-  if (!(msg.again && found)) scrollPending = true;
+  if (!found) scrollPending = true;
   return placeMarker();
 }
 
@@ -376,7 +376,8 @@ async function placeMarker() {
   markerPage = target;
   const mr = marker.getBoundingClientRect();
   const scroll = scrollPending;
-  scrollPending = false;
+  // a guess in a stale PDF is not the spot yet
+  scrollPending = stale && m.score < need;
   if (scroll && (mr.top < 0 || mr.bottom > innerHeight)) {
     // a jump of more than a screen is worth returning from
     if (Math.abs(mr.top - innerHeight / 3) > innerHeight) remember();

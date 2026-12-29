@@ -74,8 +74,8 @@ the editor plugins send the cursor when the preview starts;
 the viewer replays a reveal that arrived before its first PDF loaded
 
 while typing, the PDF lacks the newest words, so their spot cannot be found yet
-- the server marks such a reveal `stale` and sends it `again` with
-    the first complete PDF that has the edit, as
+- the server marks such a reveal `stale` and repeats it, with the same `id`,
+    with the first complete PDF that has the edit, as
     a partial one may end before it
 - the viewer moves for a stale reveal only if at least half of
     the context matches; else the view stays.

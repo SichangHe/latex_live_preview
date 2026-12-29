@@ -98,6 +98,8 @@ const viewStays = (browser, source) =>
     const end = { line, character: BODY.length };
     insert(send, uri, 2, end, TYPED);
     cursor(BODY.length + TYPED.length);
+    // someone else adds lines above; the editor sends no new cursor for that
+    insert(send, uri, 3, { line: 1, character: 0 }, "% a note\n% another\n");
     await page.waitForFunction((typed) => document.querySelector('[data-page="2"] .textLayer').textContent.replace(/\s/g, "").includes(typed), "Anaistyping", { timeout: 20000 });
     await upToDate(page);
     await new Promise((r) => setTimeout(r, 1000));

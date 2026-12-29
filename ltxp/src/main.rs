@@ -268,6 +268,9 @@ struct Project {
     clients: Vec<TcpStream>,
     done: Option<Pdf>,
     partial: Option<Pdf>,
+    /// run dirs of the partial PDFs a viewer still shows, as `ltxp_core::viewer` picks them:
+    /// each has more pages than all newer ones
+    viewed_partials: Vec<PathBuf>,
     auto_reruns: u32,
     diagnosed: HashSet<PathBuf>,
     /// content hash of each watched file as last seen on disk
@@ -321,6 +324,19 @@ fn pdf_msg(p: &Pdf, first_changed: u64) -> Value {
     json!({ "type": "pdf", "gen": p.generation, "kind": kind, "firstChanged": first_changed, "url": format!("/out/{dir}/main.pdf") })
 }
 
+/// Pages of the partial PDF in run dir `dir`, which is named `g{generation}p{pages}`.
+fn partial_pages(dir: &Path) -> Option<u64> {
+    dir.file_name()?.to_str()?.split_once('p')?.1.parse().ok()
+}
+
+/// A cursor position shown before the PDF had the latest edit.
+struct EarlyReveal {
+    /// same for its repetition, so a viewer that found the spot does not scroll again
+    id: u64,
+    uri: String,
+    pos: Value,
+}
+
 struct Server {
     tx: Sender<Msg>,
     /// editor attached over stdin/stdout
@@ -336,7 +352,7 @@ struct Server {
     cursor: Option<(String, Value)>,
     /// last reveal (uri, position), if no complete PDF had the latest edit then (a partial one
     /// may end before it): shown again once one has
-    early_reveal: Option<(String, Value)>,
+    early_reveal: Option<EarlyReveal>,
     /// file whose paper to preview, though the editor may open files of other papers before it;
     /// from `initializationOptions.preview`, until that file is open
     first: Option<PathBuf>,
@@ -414,7 +430,7 @@ impl Server {
                     p.clients.push(s);
                     // 🧑 "When the preview first opens, it is not synchronized to the cursor position, which it should."
                     if let Some((uri, pos)) = self.cursor.clone() {
-                        self.reveal(&uri, &pos, false);
+                        self.reveal(&uri, &pos, None);
                     }
                 }
             }
@@ -521,6 +537,7 @@ impl Server {
             clients: vec![],
             done: None,
             partial: None,
+            viewed_partials: Vec::new(),
             auto_reruns: 0,
             diagnosed: HashSet::new(),
             disk_hash: HashMap::new(),
@@ -587,16 +604,20 @@ impl Server {
         let Some(p) = &mut self.project else { return };
         p.broadcast(&pdf_msg(&pdf, pdf.first_changed));
         if pdf.kind == Kind::Partial {
+            p.viewed_partials
+                .retain(|dir| partial_pages(dir) > partial_pages(&pdf.dir));
+            p.viewed_partials.push(pdf.dir.clone());
             p.partial = Some(pdf);
             return;
         }
         let current = pdf.generation == p.engine.generation();
         let first_done = p.done.is_none();
         p.done = Some(pdf.clone());
+        p.viewed_partials.clear();
         if first_done && let Some((uri, pos)) = self.cursor.clone() {
-            self.reveal(&uri, &pos, false);
-        } else if current && let Some((uri, pos)) = self.early_reveal.take() {
-            self.reveal(&uri, &pos, true);
+            self.reveal(&uri, &pos, None);
+        } else if current && let Some(r) = self.early_reveal.take() {
+            self.reveal(&r.uri, &r.pos, Some(r.id));
         }
         let Some(p) = &mut self.project else { return };
         let mut macros = sync::Macros::new();
@@ -802,6 +823,7 @@ impl Server {
             .into_iter()
             .flatten()
             .map(|pdf| pdf.dir.as_path())
+            .chain(p.viewed_partials.iter().map(PathBuf::as_path))
             .collect();
         let live = format!("g{}", p.engine.generation());
         for e in std::fs::read_dir(&p.run_dir)
@@ -918,9 +940,9 @@ impl Server {
         });
     }
 
-    /// Editor cursor: show the exact spot in the viewer. `again`: the same reveal as before,
-    /// now that the PDF has the latest edit. Takes one `synctex` run.
-    fn reveal(&mut self, uri: &str, pos: &Value, again: bool) {
+    /// Editor cursor: show the exact spot in the viewer. `again`: id of the earlier reveal
+    /// that this repeats, now that the PDF has the latest edit. Takes one `synctex` run.
+    fn reveal(&mut self, uri: &str, pos: &Value, again: Option<u64>) {
         let Some((pdf, generation, stale)) = self.project.as_ref().and_then(|p| {
             let done = p.done.as_ref().map(|d| d.generation);
             Some((
@@ -931,7 +953,6 @@ impl Server {
         }) else {
             return;
         };
-        self.early_reveal = stale.then(|| (uri.to_string(), pos.clone()));
         let file = uri2path(uri);
         let Some(text) = read_text(&self.docs, &file) else {
             return;
@@ -942,6 +963,12 @@ impl Server {
         );
         self.reveal_seq += 1;
         let (seq, tx) = (self.reveal_seq, self.tx.clone());
+        let id = again.unwrap_or(seq);
+        self.early_reveal = stale.then(|| EarlyReveal {
+            id,
+            uri: uri.to_string(),
+            pos: pos.clone(),
+        });
         let macros = self
             .project
             .as_ref()
@@ -953,7 +980,7 @@ impl Server {
                     v["type"] = "reveal".into();
                     v["gen"] = generation.into();
                     v["stale"] = stale.into();
-                    v["again"] = again.into();
+                    v["id"] = id.into();
                     let _ = tx.send(Msg::Reveal(seq, v));
                 }
                 None => log(&format!(
@@ -1092,7 +1119,17 @@ impl Server {
             "textDocument/didChange" => {
                 let file = uri2path(uri);
                 let Some(text) = self.docs.get_mut(&file) else { return };
+                let n_lines = text.lines().count();
                 let line = apply_changes(text, params["contentChanges"].as_array().map_or(&[][..], Vec::as_slice));
+                let n_new = text.lines().count();
+                // someone else's edit above moves the spot without a message of the cursor
+                if let Some(r) = &mut self.early_reveal
+                    && uri2path(&r.uri) == file
+                    && let Some(at) = r.pos["line"].as_u64()
+                    && at > line as u64
+                {
+                    r.pos["line"] = (at + n_new as u64).saturating_sub(n_lines as u64).into();
+                }
                 self.on_edit(&file, line);
             }
             "textDocument/didSave" => {
@@ -1122,14 +1159,14 @@ impl Server {
             }
             "ltxp/cursor" => {
                 self.cursor = Some((uri.to_string(), params["position"].clone()));
-                self.reveal(uri, &params["position"], false);
+                self.reveal(uri, &params["position"], None);
             }
             "workspace/executeCommand" => {
                 let mut result = Value::Null;
                 match params["command"].as_str() {
                     Some("ltxp.forwardSearch") => {
                         let args = &params["arguments"];
-                        self.reveal(args[0].as_str().unwrap_or(""), &args[1], false);
+                        self.reveal(args[0].as_str().unwrap_or(""), &args[1], None);
                     }
                     Some("ltxp.logPath") => {
                         result = self.project.as_ref().and_then(|p| p.done.as_ref()).map_or(Value::Null, |d| {
