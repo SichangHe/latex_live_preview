@@ -295,6 +295,7 @@ impl Engine {
                 .collect();
         }
         // SAFETY: signal 0 only asks whether the process exists
+        #[expect(clippy::disallowed_methods, reason = "signal 0; only ESRCH counts")]
         let gone = |pid| {
             let failed = unsafe { libc::kill(pid, 0) } != 0;
             failed

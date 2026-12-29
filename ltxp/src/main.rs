@@ -849,6 +849,7 @@ impl Server {
                 .and_then(|m| m.modified())
                 .is_ok_and(|t| t.elapsed().is_ok_and(|d| d > GC_INTERVAL));
             if old {
+                #[expect(clippy::disallowed_methods, reason = "inside the run dir that this server created and locks")]
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }

@@ -167,6 +167,17 @@ local function become(dir, msg)
 end
 
 local gc_paused = false
+local function pause_gc()
+  collectgarbage("stop")
+  gc_paused = true
+end
+--- Does nothing unless paused: `restart` also begins a collection, which makes the kernel copy the
+--- heap that the snapshots share. Resume the GC only through this function.
+local function resume_gc()
+  if not gc_paused then return end
+  gc_paused = false
+  collectgarbage("restart")
+end
 --- Snapshot: park on a FIFO; each `go GEN` forks a clone that resumes as generation GEN
 --- with fresh source content; `quit` ends the snapshot. The clone pauses Lua GC until its
 --- first new page is out: a collection touches the whole inherited heap, making the kernel
@@ -186,8 +197,7 @@ local function park()
       F.exit(0)
     end
     if new_gen and child == 0 then
-      collectgarbage("stop")
-      gc_paused = true
+      pause_gc()
       gen, start_page, last_finish_s = tonumber(new_gen), page, 0
       local dir = run_dir .. "/g" .. gen
       become(dir, "done " .. dir)
@@ -204,7 +214,7 @@ end
 local finishing = false
 local function finish_early()
   local dir = run_dir .. "/g" .. gen .. "p" .. page
-  collectgarbage("stop")
+  pause_gc()
   become(dir, "partial " .. page .. " " .. dir)
   finishing = true
 end
@@ -240,11 +250,7 @@ luatexbase.add_to_callback("finish_pdfpage", function(shipping)
   -- Also called for form XObjects (embedded PDF figures, saved boxes); only pages count.
   if not shipping then return shipping end
   page = page + 1
-  -- `restart` also begins a collection, so a run that did not pause the GC must not call it
-  if gc_paused and page == start_page + 2 then
-    gc_paused = false
-    collectgarbage("restart")
-  end
+  if page == start_page + 2 then resume_gc() end
   maybe_snapshot(true)
   local now = os.gettimeofday()
   if page > start_page and now - last_finish_s >= FINISH_GAP_S then

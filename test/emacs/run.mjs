@@ -6,6 +6,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { BIN } from "../bin.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const PORT = 47312;
@@ -20,7 +21,7 @@ const plugin = path.join(ROOT, "editors/emacs");
 const emacs = spawn("docker", [
   "run", "--rm", "--name", name, "--network", "host", "-v", "/:/host", "-v", `${work}:${work}`, "-v", `${plugin}:${plugin}:ro`, "-v", `${import.meta.dirname}:/drive:ro`,
   "-e", `LTXP_PORT=${PORT}`, "-e", `LTXP_TEST_DIR=${work}`, "-e", `LTXP_PLUGIN=${plugin}/ltxp.el`,
-  "-e", `LTXP_TEST_CMD=chroot --userspec=${uid} /host env PATH=${process.env.PATH} HOME=${os.homedir()} ${ROOT}/target/release/ltxp`,
+  "-e", `LTXP_TEST_CMD=chroot --userspec=${uid} /host env PATH=${process.env.PATH} HOME=${os.homedir()} ${BIN}`,
   `silex/emacs:${process.env.EMACS_VERSION ?? "30"}`, "emacs", "--batch", "-l", "/drive/drive.el",
 ], { stdio: ["ignore", "ignore", fs.openSync(path.join(work, "emacs.err"), "w")] });
 const fail = (m) => {

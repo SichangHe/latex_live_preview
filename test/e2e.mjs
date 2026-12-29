@@ -5,9 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { BIN, CHROME } from "./bin.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const CHROME = process.env.LTXP_CHROME ?? path.join(os.homedir(), ".cache/ms-playwright/chromium-1200/chrome-linux64/chrome");
 const N_CLICKS = Number(process.env.LTXP_E2E_CLICKS ?? 40);
 /** Word prefix to click and search, e.g. `qf` for footnote words in test/footnote. */
 const W = process.env.LTXP_E2E_WORD ?? "q";
@@ -29,9 +29,9 @@ const fail = (m) => {
 fs.writeFileSync(path.join(tmp, "init.lua"), `
 vim.opt.rtp:prepend(${JSON.stringify(path.join(ROOT, "editors/nvim"))})
 vim.ui.open = function(url) vim.g.ltxp_url = url; return nil, nil end
-require("ltxp").setup({ cmd = { ${JSON.stringify(path.join(ROOT, "target/release/ltxp"))} } })
+require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })
 `);
-const nvimProc = spawn("nvim", ["--headless", "--listen", sock, "-u", path.join(tmp, "init.lua"), texFile], {
+const nvimProc = spawn("nvim", ["--headless", "-n", "--listen", sock, "-u", path.join(tmp, "init.lua"), texFile], {
   stdio: ["ignore", "ignore", fs.openSync(path.join(tmp, "nvim.err"), "w")],
 });
 const lua = (code) => JSON.parse(execFileSync("nvim", ["--server", sock, "--remote-expr", `json_encode(luaeval(${JSON.stringify(code)}))`]).toString());
@@ -320,9 +320,11 @@ if (process.env.LTXP_E2E_MATH) {
     if (got && got.line === li && got.col >= lo - 1 && got.col <= hi + 1) clickOk++;
     else fail(`math click ${m[2]} line ${li + 1} -> ${JSON.stringify(got)}, want line ${li} cols ${lo}..${hi}`);
   }
+  if (!mathTried || !clickTried) fail(`no formula to test in ${texFile}`);
   console.log(`math click lands in its formula ${clickOk}/${clickTried}`);
 }
 
+if (!tried || !fwdTried) fail(`nothing to click or to search in ${texFile}; is it the main file?`);
 console.log(`typing latency ${latencyMs} ms; inverse exact ${exact}/${tried} (same line only ${sameLine}); forward exact ${fwdExact}/${fwdTried} (box only ${fwdBox})`);
 await browser.close();
 keys("<Esc>:qa!<CR>");

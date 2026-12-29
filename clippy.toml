@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "libc::kill", reason = "PIDs are reused: signal only a child not yet waited for, or send signal 0 and count only ESRCH as gone" },
+    { path = "std::fs::remove_dir_all", reason = "a folder's name does not prove it is ours: check its lock and identity first" },
+]

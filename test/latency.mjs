@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
+import { BIN, CHROME } from "./bin.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const SLOW_MS = 1000;
@@ -21,7 +22,7 @@ const editFile = path.join(work, editName);
 const uri = pathToFileURL(editFile).href;
 let text = fs.readFileSync(editFile, "utf8");
 const errLog = path.join(tmp, "ltxp.err");
-const server = spawn(path.join(ROOT, "target/release/ltxp"), [], { stdio: ["pipe", "pipe", fs.openSync(errLog, "w")] });
+const server = spawn(BIN, [], { stdio: ["pipe", "pipe", fs.openSync(errLog, "w")] });
 process.on("exit", () => server.kill("SIGTERM"));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const send = (msg) => {
@@ -71,8 +72,7 @@ while (!pdfs.some((p) => p.kind === "done") || Date.now() - lastEventMs < 4000) 
 const line = Number(lineArg) - 1;
 let page = null;
 if (process.env.LTXP_VIEWER) {
-  const exe = process.env.LTXP_CHROME ?? path.join(os.homedir(), ".cache/ms-playwright/chromium-1200/chrome-linux64/chrome");
-  const browser = await chromium.launch({ executablePath: exe });
+  const browser = await chromium.launch({ executablePath: CHROME });
   process.on("exit", () => browser.close());
   page = await browser.newPage({ viewport: { width: 1000, height: 1200 } });
   if (process.env.LTXP_CONSOLE) page.on("console", (m) => m.text().startsWith("T ") && console.log(m.text()));

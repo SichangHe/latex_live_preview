@@ -6,13 +6,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { BIN, CHROME } from "./bin.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const CHROME = process.env.LTXP_CHROME ?? path.join(os.homedir(), ".cache/ms-playwright/chromium-1200/chrome-linux64/chrome");
 const PORT = 47581;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-links-"));
 fs.cpSync(path.join(ROOT, "test/links"), tmp, { recursive: true });
-const server = spawn(path.join(ROOT, "target/release/ltxp"), [path.join(tmp, "main.tex")], {
+const server = spawn(BIN, [path.join(tmp, "main.tex")], {
   env: { ...process.env, LTXP_PORT: String(PORT), BROWSER: "true", PATH: `${tmp}:${process.env.PATH}` },
   stdio: ["ignore", "ignore", "ignore"],
 });

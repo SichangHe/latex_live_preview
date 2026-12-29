@@ -11,6 +11,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { BIN } from "./bin.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 /** Quiet time that counts as settled; slow machines need more, since bibtex runs emit nothing. */
@@ -32,7 +33,7 @@ const fail = (m) => {
 const DISK = process.env.LTXP_TEST_DISK === "1";
 process.on("exit", () => server.kill("SIGTERM"));
 const errLog = path.join(tmp, "ltxp.err");
-const server = spawn(path.join(ROOT, "target/release/ltxp"), DISK ? [mainFile] : [], { stdio: ["pipe", "pipe", fs.openSync(errLog, "w")] });
+const server = spawn(BIN, DISK ? [mainFile] : [], { stdio: ["pipe", "pipe", fs.openSync(errLog, "w")] });
 const send = (msg) => {
   const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...msg }));
   server.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);

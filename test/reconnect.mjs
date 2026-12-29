@@ -5,8 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { BIN, CHROME } from "./bin.mjs";
 
-const browser = await chromium.launch({ executablePath: process.env.LTXP_CHROME });
+const browser = await chromium.launch({ executablePath: CHROME });
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-reconnect-"));
 const file = path.join(dir, "main.tex");
 const write = (word) => fs.writeFileSync(file, `\\documentclass{article}
@@ -16,7 +17,7 @@ ${"earlierpage\\newpage ".repeat(6)}${word}
 `);
 let server;
 async function start(port) {
-  server = spawn(process.env.LTXP_BIN ?? path.resolve(import.meta.dirname, "../target/release/ltxp"), [file], {
+  server = spawn(BIN, [file], {
     env: { ...process.env, LTXP_PORT: port, PATH: `${dir}:${process.env.PATH}` },
     stdio: ["ignore", "ignore", "pipe"],
   });
