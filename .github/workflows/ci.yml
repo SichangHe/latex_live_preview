@@ -113,6 +113,8 @@ jobs:
           name: equivalence-dirs
           path: eq
   macos-install:
+    # it installs the release before this one, whose faults must not block their fix
+    if: github.ref_type != 'tag'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

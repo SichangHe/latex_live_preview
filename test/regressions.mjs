@@ -20,6 +20,8 @@ const SETTLE_MS = Number(process.env.LTXP_TEST_SETTLE_MS ?? 3000);
 const CASE_MS = 6 * WAIT_MS;
 /** Longest time for a server to end when told to. */
 const STOP_MS = 20_000;
+/** Longest time for one short command, as a blocking call stops the timers above. */
+const COMMAND_MS = 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function until(what, get, ms = WAIT_MS) {
@@ -92,7 +94,7 @@ class Viewer {
     const pdf = this.scratch;
     fs.writeFileSync(pdf, data);
     try {
-      return execFileSync("pdftotext", [pdf, "-"], { stdio: ["ignore", "pipe", "ignore"] }).toString();
+      return execFileSync("pdftotext", [pdf, "-"], { timeout: COMMAND_MS, stdio: ["ignore", "pipe", "ignore"] }).toString();
     } catch {
       return null;
     }
@@ -478,7 +480,7 @@ require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })`,
   });
   const sock = p.path(".nvim.sock");
   const nvim = spawn("nvim", ["--headless", "-n", "--listen", sock, "-u", p.path("init.lua")], { cwd: p.dir, stdio: "ignore" });
-  const remote = (expr) => execFileSync("nvim", ["--server", sock, "--remote-expr", expr], { stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
+  const remote = (expr) => execFileSync("nvim", ["--server", sock, "--remote-expr", expr], { timeout: COMMAND_MS, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
   const viewers = [];
   const preview = async (rel) => {
     remote(`execute("let g:opened = '' | edit ${p.path(rel)} | LtxpPreview")`);
@@ -712,7 +714,7 @@ CASES.uninstallNvimLines = async () => {
     fs.mkdirSync(path.dirname(bin), { recursive: true });
     fs.copyFileSync(BIN, bin);
     // no PATH, so that it cannot find the real VS Code
-    const r = spawnSync(bin, ["uninstall", "--yes"], { env: { HOME: home.dir }, encoding: "utf8" });
+    const r = spawnSync(bin, ["uninstall", "--yes"], { env: { HOME: home.dir }, timeout: COMMAND_MS, encoding: "utf8" });
     const left = fs.readFileSync(home.path(".config/nvim/init.lua"), "utf8");
     if (r.status !== 0 || left !== "vim.o.number = true\nvim.o.wrap = false\nrequire(\"ltxp\").setup({}); other()\n" || !r.stdout.includes("init.lua:3: require")) throw new Error(`${r.stdout}${r.stderr}${left}`);
   } finally {
