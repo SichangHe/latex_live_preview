@@ -252,16 +252,21 @@ const MIN_STALE_FIT = 0.5;
 /** page key (`url#page`) -> promise of that page's text, from pdf.js text content */
 const pageTextCache = new Map();
 
-function pageContent(i) {
-  const src = sourceFor(i);
-  if (!src) return Promise.resolve(null);
-  const key = `${src.url}#${i}`;
-  if (!pageTextCache.has(key)) {
-    if (pageTextCache.size > 2000) pageTextCache.clear();
-    const text = src.doc.getPage(i).then((pg) => pg.getTextContent()).then((tc) => tc.items.map((it) => it.str ?? "").join(""));
-    pageTextCache.set(key, text.catch(() => null));
+/** Text of page `i`, or null if it cannot be read. A PDF replaced while being read fails, so
+ * this then reads its successor: else a chance match on another page would win. */
+async function pageContent(i) {
+  for (;;) {
+    const src = sourceFor(i);
+    if (!src) return null;
+    const key = `${src.url}#${i}`;
+    if (!pageTextCache.has(key)) {
+      if (pageTextCache.size > 2000) pageTextCache.clear();
+      const text = src.doc.getPage(i).then((pg) => pg.getTextContent()).then((tc) => tc.items.map((it) => it.str ?? "").join(""));
+      pageTextCache.set(key, text.catch(() => null));
+    }
+    const text = await pageTextCache.get(key);
+    if (text !== null || sourceFor(i) === src) return text;
   }
-  return pageTextCache.get(key);
 }
 
 /** Best `{page, score}` for `before`|`after` among `list`; ties go to pages nearer `hint`s. */
