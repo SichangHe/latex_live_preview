@@ -3,6 +3,8 @@
 
 Write LaTeX in your own editor and watch the PDF update in your browser as you type.
 
+[![One-minute demo: the PDF follows the typing, a click in the PDF moves the editor's cursor, and two people write in one paper](https://github.com/SichangHe/latex_live_preview/releases/download/demo-videos/ltxp-teamtypev.gif)](https://github.com/SichangHe/latex_live_preview/releases/download/demo-videos/ltxp-teamtypev.mp4)
+
 - **Fast**: the PDF usually updates within half a second, even in long documents.
 - **Exact jumps**: click a word in the PDF and your editor's cursor lands on that character (inside math, it may be only close). Move the cursor and the PDF marks the spot.
 - **Local**: your files stay on your computer, compiled by your own TeX Live.
