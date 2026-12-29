@@ -44,10 +44,41 @@ build: see "Build from source" in `reference.md`
         `pick_resume`, `mark_changed`, `keeps`, `differs`, `source_for`,
         `rerun_decision`, `disk_change`); `verify/check.sh` runs `cargo verus`
         in a container (prebuilt Verus needs glibc 2.39)
+- traps in testing (for our own machines, see also `docs/testing-ltxp.md` in
+    the private repo with the browser editor)
+    - CI runs only the simulations, the proofs, clippy, `equivalence.mjs` and
+        an install. Run the other tests by hand before a release
+    - a copied `ltxp` binary needs `libltxpfork.so` beside it, else
+        it ends at once and a test that waits for it hangs
+    - only `regressions.mjs`, `typing_view.mjs` and `reconnect.mjs`
+        heed `LTXP_BIN`; the others would silently test `target/release/ltxp`
+        again
+    - `e2e.mjs` that ends without a message may be out of memory:
+        3 GB was once too little, but enough with version 0.0.17
+    - pass `e2e.mjs` a main file: with `multifile/chap.tex` it reports 0/0
+    - slow machine: raise `LTXP_TEST_WAIT_MS` and `LTXP_TEST_SETTLE_MS`;
+        a Mac was once quiet for 15 s between 2 runs.
+        Wait for events, not for a time
+    - `retry_partial_cleanup` failed once in a parallel run, cause unknown
+    - a test for a race must fail with the old release (`LTXP_BIN`):
+        short documents finish before partial PDFs matter, so make pages slow,
+        as `typing_view.mjs` does
+    - Emacs without Docker: run a copy of `emacs/run.mjs` that
+        starts the local Emacs
+    - Neovim killed in a test leaves a swap file that disturbs the next run:
+        end it with `:qa!`
+- try a change of the viewer without building: let Playwright's `page.route`
+    serve your `viewer.js`.
+    The binary must be of the same version, as `core.js` and `core.wasm`
+    come from it
+- measure memory only once LaTeX is quiet for 10 s, several times:
+    1 paper gave 1.4 to 2.9 GB. How: `../resource_usage.md`
 - CI (`ci.yml`)
     - Linux: simulation test, Verus proofs
     - macOS: clippy, equivalence in editor and disk modes;
         installs the latest release and compiles
+    - macOS has its own warnings and paths: before pushing to main,
+        push a branch and run `gh workflow run ci.yml --ref BRANCH`
 - to release: same version in `Cargo.toml`, `Cargo.lock`,
     `editors/emacs/ltxp.el` and `editors/vscode/package.json`; push, wait for
     CI, then push the tag and write the release notes
@@ -62,3 +93,5 @@ build: see "Build from source" in `reference.md`
     generated lazy.nvim specs, the Emacs loader line and the VS Code extension
 - documents: `git config core.hooksPath .githooks` once per clone; then
     `fmtm --staged` formats `docs/` before each commit
+    - "Invalid cross-device link" (a worktree on another disk than `.git`):
+        the commit is formatted, your files are not; run `git checkout -- docs`

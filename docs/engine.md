@@ -61,37 +61,6 @@ driver
     forces copy-on-write of it
 - events go to FIFO `ev` as `GEN KIND ...` lines
 
-output isolation
-- each TeX process works in its own output dir (its cwd), so
-    outputs never collide
-    - cold gens start there; `TEXINPUTS` puts the output dir, then
-        the project, first
-    - `\include{chapters/x}` writes `chapters/x.aux`: `find_write_file`
-        makes the sub-folders, and seeding, seed hashes and detach keep them
-- a clone or finisher whose detach fails (full disk) exits at once
-- detach: chdir into a new dir; copy every writable file's prefix (up to
-    the offset recorded at fork, through a read handle opened before the fork)
-    into it and dup it over the old fd
-    - names, offsets and read handles are taken at fork:
-        the parent may later rename (`main.synctex(busy)`) or delete files
-    - works because TeX's outputs are append-only
-    - the other files in the output dir (`main.bbl`, a `.toc`
-        not yet rewritten, closed chapter `.aux` files)
-        are read into memory at fork and written into the new dir
-        - without them every edit of a bibtex paper lost the references and
-            forced a full compile
-        - a file unchanged since the last fork is not read again, so
-            snapshots share its memory
-        - files from 4 MiB are written once to `store/` and hard-linked,
-            read-only; the driver unlinks one before TeX or Lua writes it
-        - cost: a program writing such a file in the output dir by
-            other means gets an error;
-            alternative was keeping every snapshot's dir, but
-            the parent rewrites those files
-- the driver wraps `os.execute`/`io.popen`/...
-    to `cd` into the project first, so shell-escape tools run and
-    write there as in a normal build
-
 server-side engine
 - edit(file, line): resume the latest non-stale snapshot;
     drop stale ones after sending `go`
@@ -109,6 +78,8 @@ server-side engine
     - one left over keeps the memory of its whole run, 0.45 GB with `acmart`
 - before the first snapshot the driver collects Lua garbage: later,
     a collection makes the kernel copy the heap that the snapshots share
+    - `collectgarbage("restart")` begins a collection too:
+        call it only after a `stop`
 - only events of the current gen count; older gens' snapshots are told to
     quit
 - snapshots ~4 to 6 MB each: above `LTXP_MAX_SNAPS` (400)
@@ -121,71 +92,13 @@ server-side engine
 server (`ltxp/src/main.rs`): one actor thread owns all state
 - stdin (LSP), event FIFO, HTTP connections, timers,
     SyncTeX workers send it `Msg`s
-- starting another generation cancels the previous one through its parent
-    - the server owns the cold child until it waits for it
-    - a parked snapshot waits for its clone and the command FIFO.
-        The next command stops any still-waitable clone before starting
-        another. Eviction of that parent waits until the next generation
-    - a locked TeX process may not send signals (`docs/sandbox.md`), so
-        ltxp also kills the clone itself.
-        Its PID comes through the event FIFO, where a document can write too:
-        only a member of the group below is killed, never the guard
-- shutdown, SIGTERM/SIGHUP/SIGINT and stdin EOF stop TeX and
-    bibliography tools and remove the run dir before the server replies or
-    exits
-    - both helpers start on a thread that is never locked, since
-        a locked one cannot remove the run dir
-    - a shell leads their process group across cold starts.
-        On EOF from ltxp it signals its own group with `kill -KILL 0`, so
-        no saved group number can target a later process
-    - a second shell removes the run dir after both the server and
-        the group leader close their pipe, even if ltxp itself died by SIGKILL
-    - parked snapshots also poll the event FIFO while waiting for commands
-        - if the server and both helpers die, the only reader disappears
-        - parked snapshots exit without touching the run dir
-        - on macOS `poll` does not report this, so
-            there they stay until they are killed by hand (tried)
-    - on Linux, TeX and bibliography tools launched directly by
-        ltxp request SIGKILL if their parent dies, including during startup
-    - on Linux and macOS, startup locks a private per-user directory in
-        shared memory or temporary storage while collecting abandoned runs and
-        creating a new one.
-        The server and helper share a lock file beside the run.
-        Collection requires its lock and a matching device and inode.
-        Removing the lock file last lets the next start retry an interrupted
-        removal.
-- auto rerun after `done` when aux files changed vs seed,
-    at most `MAX_AUTO_RERUNS` in a row
-    - runs `bibtex`/`biber` first when needed; saving a `.bib` forces this
-        - one that runs for over 2 minutes is killed and counts as failed
-        - a running one counts as compiling and no second one starts; if
-            the user typed meanwhile, its result is stale and
-            it runs again after the next compile
 - diagnostics: `-file-line-error` lines of the done log
     - `max_print_line` is raised, or TeX wraps them at 79 columns
-- GC of old run dirs every 10 s
-- disk changes (`ltxp/src/watch.rs`):
-    polls mtime+size every 300 ms under the project dir (non-hidden, depth ≤ 4,
-    ≤ 512 dirs); portable to macOS
-    - files TeX has read are polled wherever they are
-    - only watched extensions; files open in the editor are skipped, since
-        the editor buffer wins
-    - unchanged content (hash) is ignored, so
-        tools rewriting identical files cause no loop
-    - a non-input changed while
-        TeX runs is applied after the run (`policy::Deferred`), never dropped
-        - the run counts for 0.7 s more, as
-            the watcher sees its last writes late
-        - one that changed during 3 runs in a row may be written by
-            TeX's own shell-escape tools: it is applied after 1, 2, 4, ...
-            s, up to an hour
-        - cost: such a tool keeps the preview compiling, ever more rarely;
-            dropping the file left a really changed one stale
-    - a removed input, gone for two polls, recompiles
-    - a file closed in the editor counts from what is on disk then
-    - TeX input → incremental edit from the first changed line; `.bib`
-        → bibtex/biber rerun; other → cold gen seeded with
-        the last done aux files
+- GC of old run dirs every 10 s more
+- [engine/processes.md](engine/processes.md): output dirs, starting, killing,
+    cleaning up; read before touching any of these
+- [engine/reruns.md](engine/reruns.md): cross-references, bibtex, files that
+    change on disk
 
 measured (generated docs, this machine)
 - 256 pages: cold 5.5 s; edit at page 170 → partial PDF ~0.14 s;

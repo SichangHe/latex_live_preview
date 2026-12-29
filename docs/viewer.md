@@ -88,3 +88,12 @@ loads finish out of order
 - "stopped by an error": the `errors` message carries `stopped`,
     the generation that crashed or ended without a PDF; a newer one clears it
 - a finished run with LaTeX errors says "up to date", beside the error box
+
+PDFs are replaced at any moment: whatever awaits must expect it
+- reading a page's text fails if its PDF was replaced meanwhile.
+    Read it again from the new one: taken as "no match",
+    it put the cursor's mark on another page
+- a server message can overtake the PDF it is about, as PDFs load slowly:
+    compare its `gen` with that of the loaded PDF
+- a restarted server uses the same generation numbers and URLs again, so
+    the page reloads on reconnecting
