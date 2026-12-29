@@ -48,6 +48,9 @@ build: see "Build from source" in `reference.md`
         an install. Run the other tests by hand before a release
     - a copied `ltxp` binary needs `libltxpfork.so` beside it, else
         it ends at once and a test that waits for it hangs
+    - only `regressions.mjs`, `typing_view.mjs` and `reconnect.mjs`
+        heed `LTXP_BIN`; the others would silently test `target/release/ltxp`
+        again
     - `e2e.mjs` that ends without a message may be out of memory:
         3 GB was once too little, but enough with version 0.0.17
     - pass `e2e.mjs` a main file: with `multifile/chap.tex` it reports 0/0
