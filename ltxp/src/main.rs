@@ -156,6 +156,7 @@ fn main() {
         project: None,
         next_id: 1,
         reveal_seq: 0,
+        early_reveal: None,
     };
     if let Some(f) = arg {
         srv.start_project(main_of_arg(&f).unwrap_or_else(|e| fail(&e)));
@@ -332,6 +333,9 @@ struct Server {
     /// last editor cursor (uri, position), shown again when a viewer connects or a first PDF
     /// is ready, so the preview opens at the cursor
     cursor: Option<(String, Value)>,
+    /// last reveal (uri, position), if no complete PDF had the latest edit then (a partial one
+    /// may end before it): shown again once one has
+    early_reveal: Option<(String, Value)>,
     /// file whose paper to preview, though the editor may open files of other papers before it;
     /// from `initializationOptions.preview`, until that file is open
     first: Option<PathBuf>,
@@ -409,7 +413,7 @@ impl Server {
                     p.clients.push(s);
                     // 🧑 "When the preview first opens, it is not synchronized to the cursor position, which it should."
                     if let Some((uri, pos)) = self.cursor.clone() {
-                        self.reveal(&uri, &pos);
+                        self.reveal(&uri, &pos, false);
                     }
                 }
             }
@@ -585,10 +589,13 @@ impl Server {
             p.partial = Some(pdf);
             return;
         }
+        let current = pdf.generation == p.engine.generation();
         let first_done = p.done.is_none();
         p.done = Some(pdf.clone());
         if first_done && let Some((uri, pos)) = self.cursor.clone() {
-            self.reveal(&uri, &pos);
+            self.reveal(&uri, &pos, false);
+        } else if current && let Some((uri, pos)) = self.early_reveal.take() {
+            self.reveal(&uri, &pos, true);
         }
         let Some(p) = &mut self.project else { return };
         let mut macros = sync::Macros::new();
@@ -910,16 +917,20 @@ impl Server {
         });
     }
 
-    /// Editor cursor: show the exact spot in the viewer.
-    fn reveal(&mut self, uri: &str, pos: &Value) {
-        let Some(pdf) = self
-            .project
-            .as_ref()
-            .and_then(Project::shown)
-            .map(|pdf| pdf.dir.join("main.pdf"))
-        else {
+    /// Editor cursor: show the exact spot in the viewer. `again`: the same reveal as before,
+    /// now that the PDF has the latest edit. Takes one `synctex` run.
+    fn reveal(&mut self, uri: &str, pos: &Value, again: bool) {
+        let Some((pdf, generation, stale)) = self.project.as_ref().and_then(|p| {
+            let done = p.done.as_ref().map(|d| d.generation);
+            Some((
+                p.shown()?.dir.join("main.pdf"),
+                p.engine.generation(),
+                done != Some(p.engine.generation()),
+            ))
+        }) else {
             return;
         };
+        self.early_reveal = stale.then(|| (uri.to_string(), pos.clone()));
         let file = uri2path(uri);
         let Some(text) = read_text(&self.docs, &file) else {
             return;
@@ -939,6 +950,9 @@ impl Server {
             move || match sync::forward(&pdf, &file, line, col, &text, &macros) {
                 Some(mut v) => {
                     v["type"] = "reveal".into();
+                    v["gen"] = generation.into();
+                    v["stale"] = stale.into();
+                    v["again"] = again.into();
                     let _ = tx.send(Msg::Reveal(seq, v));
                 }
                 None => log(&format!(
@@ -1107,14 +1121,14 @@ impl Server {
             }
             "ltxp/cursor" => {
                 self.cursor = Some((uri.to_string(), params["position"].clone()));
-                self.reveal(uri, &params["position"]);
+                self.reveal(uri, &params["position"], false);
             }
             "workspace/executeCommand" => {
                 let mut result = Value::Null;
                 match params["command"].as_str() {
                     Some("ltxp.forwardSearch") => {
                         let args = &params["arguments"];
-                        self.reveal(args[0].as_str().unwrap_or(""), &args[1]);
+                        self.reveal(args[0].as_str().unwrap_or(""), &args[1], false);
                     }
                     Some("ltxp.logPath") => {
                         result = self.project.as_ref().and_then(|p| p.done.as_ref()).map_or(Value::Null, |d| {
