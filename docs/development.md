@@ -57,6 +57,10 @@ build: see "Build from source" in `reference.md`
         Wait for events, not for a time
     - run `cargo test -p ltxp` with `--test-threads=1`, as CI does:
         `retry_partial_cleanup` failed once beside other tests, cause unknown
+    - `regressions.mjs 2/4` hung once in CI, with `ltxp` and
+        its 2 helpers alive but no LaTeX; cause unknown, 84 more runs passed.
+        A case or server that hangs is now stopped and named, with the end of
+        its log
     - a test for a race must fail with the old release (`LTXP_BIN`):
         short documents finish before partial PDFs matter, so make pages slow,
         as `typing_view.mjs` does
