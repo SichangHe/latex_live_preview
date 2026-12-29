@@ -16,6 +16,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WAIT_MS = Number(process.env.LTXP_TEST_WAIT_MS ?? 40_000);
 /** Quiet time after which no compile is taken to be running; more on slow machines. */
 const SETTLE_MS = Number(process.env.LTXP_TEST_SETTLE_MS ?? 3000);
+/** Longest time for one case, so that one that hangs is named. */
+const CASE_MS = 6 * WAIT_MS;
+/** Longest time for a server to end when told to. */
+const STOP_MS = 20_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function until(what, get, ms = WAIT_MS) {
@@ -219,12 +223,19 @@ class Preview {
     this.viewer?.sse.destroy();
     const exited = new Promise((r) => (this.server.exitCode === null && this.server.signalCode === null ? this.server.once("exit", r) : r()));
     this.server.kill("SIGTERM");
+    const stuck = setTimeout(() => {
+      n_stuck++;
+      console.log(`FAIL a server ignored SIGTERM for ${STOP_MS / 1000} s; its log ends:\n${this.stderr.slice(-2000)}`);
+      this.server.kill("SIGKILL");
+    }, STOP_MS);
     await exited;
+    clearTimeout(stuck);
     this.folder.stop();
   }
 }
 
 const CASES = {};
+let n_stuck = 0;
 
 /** A viewer connecting after a finished compile must not see a stale partial last. */
 CASES.replay = async () => {
@@ -950,14 +961,20 @@ const names = part ? Object.keys(CASES).filter((_, i) => i % Number(part[2]) ===
 if (!names.length) throw new Error(`no cases in part ${process.argv[2]}`);
 let n_failed = 0;
 for (const name of names) {
+  let limit;
   try {
-    await CASES[name]();
+    await Promise.race([
+      CASES[name](),
+      new Promise((_, fail) => { limit = setTimeout(() => fail(new Error(`still running after ${CASE_MS / 1000} s`)), CASE_MS); }),
+    ]);
   } catch (e) {
     n_failed++;
     console.log(`FAIL ${name}: ${e.message}`);
     if (process.env.LTXP_TEST_LOG) for (const p of Preview.all) console.log(p.stderr.slice(-4000));
+  } finally {
+    clearTimeout(limit);
   }
   for (const p of Preview.all.splice(0)) await p.stop();
 }
 console.log(`${names.length - n_failed}/${names.length} passed`);
-process.exit(n_failed ? 1 : 0);
+process.exit(n_failed || n_stuck ? 1 : 0);

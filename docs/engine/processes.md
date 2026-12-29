@@ -74,6 +74,8 @@ starting and stopping
 - `kill(pid, 0)` failing does not mean the process is gone:
     a sandbox may forbid signals. Only "no such process" (ESRCH) counts
 - never trust a saved PID or a folder's name when killing or deleting:
-    PIDs are reused
+    PIDs are reused.
+    `../../clippy.toml` refuses both in Rust; shell code and `driver.lua`
+    rest on this note
 - a file in `store/` with 1 link may be about to be linked:
     the clean-up spares new ones

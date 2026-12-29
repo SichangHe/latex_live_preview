@@ -50,8 +50,7 @@ driver
 - `finish_pdfpage` also fires for form XObjects (`shippingout` false:
     embedded PDF figures, saved boxes); those are ignored, so
     page counts match PDF pages
-    - counting them made `first_changed` point past the edited page;
-        the viewer then kept that page stale until a later full run
+    - counting them kept the edited page stale (test `boxesAreNotPages`)
 - fork a finisher after a page if ≥ `FINISH_GAP_S` since the last one
 - finisher ends at the next `buildpage_filter` via `tex.finish`
     - calling it inside `finish_pdfpage` drops the page just shipped
@@ -78,8 +77,7 @@ server-side engine
     - one left over keeps the memory of its whole run, 0.45 GB with `acmart`
 - before the first snapshot the driver collects Lua garbage: later,
     a collection makes the kernel copy the heap that the snapshots share
-    - `collectgarbage("restart")` begins a collection too:
-        call it only after a `stop`
+    - `collectgarbage("restart")` begins a collection too: use `resume_gc`
 - only events of the current gen count; older gens' snapshots are told to
     quit
 - snapshots ~4 to 6 MB each: above `LTXP_MAX_SNAPS` (400)

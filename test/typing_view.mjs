@@ -157,22 +157,25 @@ const markStays = (browser) => {
     await upToDate(page);
     await new Promise((r) => setTimeout(r, 1000));
     // someone else writes below on the same page, which redraws it and places the mark again
-    await page.evaluate(() => (window.holdPage = 2));
+    await page.evaluate(() => {
+      window.holdPage = 2;
+      window.elsewhere = new Set();
+      new MutationObserver(() => {
+        for (const m of document.querySelectorAll(".marker")) if (m.closest(".page").dataset.page !== "2") elsewhere.add(m.closest(".page").dataset.page);
+      }).observe(document.getElementById("pages"), { childList: true, subtree: true });
+    });
     insert(send, uri, 3, { line: line + 1, character: 0 }, "\nBelow.\n");
     await page.waitForFunction(() => nHeld > 0 && document.querySelector('[data-page="2"] .textLayer').textContent.includes("Below"), null, { timeout: 20000 });
     await upToDate(page);
     await new Promise((r) => setTimeout(r, 1000));
     // an edit on the last page replaces the PDF without redrawing this one
-    await page.evaluate(() => {
-      window.holdPage = 0;
-      window.nReleased = 0;
-    });
+    await page.evaluate(() => (window.holdPage = 0));
     insert(send, uri, 4, { line: lines.length - 2 + 2, character: 0 }, "z");
-    await page.waitForFunction(() => window.nReleased > 0, null, { timeout: 20000 });
+    await page.waitForFunction(() => nReleased === nHeld, null, { timeout: 20000 });
     await upToDate(page);
     await new Promise((r) => setTimeout(r, 1000));
-    const at = await page.evaluate(() => [...document.querySelectorAll(".marker")].map((m) => m.closest(".page").dataset.page).join());
-    return at === "2" ? null : `the cursor's mark is on page ${at}`;
+    const wrong = await page.evaluate(() => [...elsewhere].join());
+    return wrong ? `the cursor's mark went to page ${wrong}` : null;
   }, (page) => page.route("**/pdf.mjs", (route) => route.fulfill({ contentType: "text/javascript", body: HOLDING_PDFJS })));
 };
 
