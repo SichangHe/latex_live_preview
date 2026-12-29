@@ -63,7 +63,13 @@ jobs:
       - name: install TeX and pdftotext
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends latexmk poppler-utils texlive-latex-extra texlive-luatex texlive-fonts-recommended
+          # building TeX's formats sometimes hangs
+          for try in 1 2 3; do
+            sudo timeout -k 10 300 apt-get install -y -qq --no-install-recommends latexmk poppler-utils texlive-latex-extra texlive-luatex texlive-fonts-recommended && exit
+            sudo pkill -KILL fmtutil || true
+            sudo timeout -k 10 300 dpkg --configure -a || true
+          done
+          exit 1
       - name: install Neovim
         run: |
           curl -fsSL "https://github.com/neovim/neovim/releases/download/${{ matrix.nvim || 'v0.11.5/nvim-linux-x86_64' }}.tar.gz" | sudo tar xz -C /opt
