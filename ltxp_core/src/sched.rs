@@ -1,4 +1,4 @@
-// 🧑 "This also needs to work for very long documents. So you need incremental change support."
+// Long documents must stay fast: only what follows a change is compiled again.
 //! Which TeX process to resume, start or kill, and which pages changed; see `docs/engine.md`.
 //! Pure: the server feeds it driver events and editor edits, and carries out its `Action`s.
 use std::collections::HashMap;
