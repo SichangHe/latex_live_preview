@@ -55,14 +55,19 @@ pub extern "C" fn v_n_pages() -> u32 {
     VIEWER.with_borrow(|v| v.n_pages() as u32)
 }
 
-/// Which PDF shows `page`: 0 done, 1 partial, 2 none.
+/// Generation of the PDF that shows `page`; `u32::MAX` if none.
 #[unsafe(no_mangle)]
 pub extern "C" fn v_source(page: u32) -> u32 {
-    VIEWER.with_borrow(|v| match v.source(page.into()) {
-        None => 2,
-        Some(d) if Some(d) == v.done => 0,
-        Some(_) => 1,
+    VIEWER.with_borrow(|v| {
+        v.source(page.into())
+            .map_or(u32::MAX, |d| d.generation as u32)
     })
+}
+
+/// Whether the PDF of `generation` is still in use.
+#[unsafe(no_mangle)]
+pub extern "C" fn v_uses(generation: u32) -> u32 {
+    VIEWER.with_borrow(|v| v.uses(generation.into()).into())
 }
 
 #[unsafe(no_mangle)]

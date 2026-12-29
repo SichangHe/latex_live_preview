@@ -13,9 +13,9 @@ const CONTEXT_CHARS = 80;
 const ANCHOR_SKIP = 60;
 const pagesEl = document.getElementById("pages");
 const statusEl = document.getElementById("status");
-/** kind (`done`|`partial`) -> {gen, url, doc}; which one shows each page, and which pages need
- * redrawing, is decided by `viewer` (ltxp_core). */
-const docs = {};
+/** generation -> {gen, kind, url, doc} of the PDFs in use; which one shows each page, and which
+ * pages need redrawing, is decided by `viewer` (ltxp_core). */
+const docs = new Map();
 /** 1-based page -> {el, url, size, zoom}: `url` is of the PDF it shows; index 0 unused */
 const pages = [null];
 let defaultSize = { w: 612, h: 792 };
@@ -24,7 +24,7 @@ let userZoom = history.state?.userZoom ?? 1;
 const zoom = () => userZoom * Math.min(2, (innerWidth - 24) / defaultSize.w);
 
 /** Which loaded PDF shows page `i`. */
-const sourceFor = (i) => docs[viewer.source(i)] ?? null;
+const sourceFor = (i) => docs.get(viewer.source(i)) ?? null;
 
 const visible = new Set();
 const observer = new IntersectionObserver((entries) => {
@@ -95,7 +95,7 @@ async function renderPage(i) {
   const links = await linkLayer(() => sourceFor(i)?.doc, page, vp, jumpTo).catch(() => document.createElement("div"));
   p.el.replaceChildren(canvas, text, links);
   // Redrawing removed the marker; place it again, since the text may have moved.
-  if (lastReveal && markerPage === i) reveal(lastReveal, false);
+  if (lastReveal && markerPage === i) placeMarker();
   viewer.drawn(i, src.gen);
   p.url = src.url;
   p.zoom = z;
@@ -104,9 +104,9 @@ async function renderPage(i) {
 /** Loads can finish out of order, so this follows the PDFs in use, not the last one loaded. */
 let stoppedGen = 0; // generation that ended without a complete PDF, or 0
 function showStatus() {
-  const { done, partial } = docs;
-  const updating = partial && !(done?.gen >= partial.gen);
-  const stopped = stoppedGen > 0 && stoppedGen >= Math.max(done?.gen ?? 0, partial?.gen ?? 0);
+  const done = docs.size > 0;
+  const updating = [...docs.values()].some((d) => d.kind === "partial");
+  const stopped = stoppedGen > 0 && stoppedGen >= Math.max(0, ...docs.keys());
   statusEl.textContent = stopped ? "stopped by an error" : updating ? "updating" : done ? "up to date" : "connected";
   statusEl.title = updating && !stopped ? "The pages after your edit are still being typeset" : "";
 }
@@ -116,8 +116,13 @@ async function load(msg) {
   const doc = await pdfjs.getDocument({ url: msg.url, isEvalSupported: false, worker }).promise.catch(() => null);
   if (!doc) return;
   if (!viewer.loaded(msg.kind, msg.gen, doc.numPages)) return doc.destroy();
-  const old = docs[msg.kind];
-  docs[msg.kind] = { gen: msg.gen, url: msg.url, doc };
+  const unused = docs.has(msg.gen) ? [docs.get(msg.gen)] : [];
+  docs.set(msg.gen, { gen: msg.gen, kind: msg.kind, url: msg.url, doc });
+  for (const [gen, d] of docs) {
+    if (viewer.uses(gen)) continue;
+    docs.delete(gen);
+    unused.push(d);
+  }
   if (pages.length <= 1) {
     const vp = (await doc.getPage(1)).getViewport({ scale: 1 });
     defaultSize = { w: vp.width, h: vp.height };
@@ -127,9 +132,9 @@ async function load(msg) {
     goTo(history.state.position);
     history.replaceState(null, "");
   }
-  if (markerPage === null && lastReveal) reveal(lastReveal);
+  if (lastReveal && (markerPage === null || scrollPending)) placeMarker();
   await renderVisible();
-  old?.doc.destroy();
+  for (const d of unused) d.doc.destroy();
   showStatus();
 }
 
@@ -241,6 +246,9 @@ function onClick(ev) {
 
 /** Fewest matching letters to trust a match; weaker matches are chance (`ltxp_core::text`). */
 const MIN_MATCH = 12;
+/** Fraction of the context letters that must match in a PDF without the latest edit: words just
+ * typed are not in it, and a few of them often occur elsewhere. */
+const MIN_STALE_FIT = 0.5;
 /** page key (`url#page`) -> promise of that page's text, from pdf.js text content */
 const pageTextCache = new Map();
 
@@ -283,21 +291,36 @@ let revealSeq = 0;
 /** Last reveal request and the page its marker is on, to restore the marker after redraws. */
 let lastReveal = null;
 let markerPage = null;
+/** `lastReveal` has not scrolled the view to its spot yet. */
+let scrollPending = false;
+
+function reveal(msg) {
+  const found = !scrollPending && lastReveal?.id === msg.id;
+  lastReveal = msg;
+  // The user may have scrolled away since the spot was found.
+  if (!found) scrollPending = true;
+  return placeMarker();
+}
+
 /** Marks the exact character matching the source context. SyncTeX's `records` only hint where:
  * they can be off by lines or pages, so their pages and neighbors are searched first, then
- * all pages. Without a confident match, highlights SyncTeX's first box instead of guessing. */
-async function reveal(msg, scroll = true) {
-  const { page, box, records, before, end } = msg;
+ * all pages. Without a confident match, highlights SyncTeX's first box instead of guessing;
+ * in a PDF without the latest edit (`stale`), leaves the view alone until a newer PDF. */
+async function placeMarker() {
+  const { page, box, records, before, end } = lastReveal;
+  const doneGen = Math.max(0, ...[...docs.values()].filter((d) => d.kind === "done").map((d) => d.gen));
+  // the message can overtake the PDF it is about
+  const stale = lastReveal.stale || doneGen < lastReveal.gen;
   // after the end of a word or paragraph, what comes next may be far away: match what is before
   const atEnd = typeof end === "string" && before.length >= MIN_MATCH;
-  const after = atEnd ? "" : msg.after;
-  lastReveal = msg;
+  const after = atEnd ? "" : lastReveal.after;
   // The first partial PDF may not reach the cursor. Retry until its marker is placed.
   if (pages.length <= 1) return;
   const seq = ++revealSeq;
   const recs = records?.length ? records : [{ page, box }];
   const nPages = pages.length - 1;
-  const need = Math.min(MIN_MATCH, before.length + after.length);
+  const nLetters = before.length + after.length;
+  const need = Math.max(Math.min(MIN_MATCH, nLetters), stale ? MIN_STALE_FIT * nLetters : 0);
   const hints = recs.map((r) => r.page);
   const near = [...new Set(hints.flatMap((h) => [h, h - 1, h + 1]))].filter((i) => i >= 1 && i <= nPages);
   let best = need ? await bestPage(near, before, after, hints) : { score: -1 };
@@ -307,11 +330,12 @@ async function reveal(msg, scroll = true) {
     if (far.score > best.score) best = far;
   }
   if (seq !== revealSeq) return;
+  if (stale && markerPage !== null && !(best.score >= need && need)) return;
   const target = best.score >= need && need ? best.page : recs[0].page;
   const p = pages[target];
   if (!p) return;
   const rec = recs.find((r) => r.page === target);
-  if (scroll && !p.el.querySelector(".textLayer")) p.el.scrollIntoView({ block: "start" });
+  if (scrollPending && !p.el.querySelector(".textLayer")) p.el.scrollIntoView({ block: "start" });
   visible.add(target);
   await renderVisible();
   if (seq !== revealSeq) return;
@@ -351,6 +375,9 @@ async function reveal(msg, scroll = true) {
   p.el.append(marker);
   markerPage = target;
   const mr = marker.getBoundingClientRect();
+  const scroll = scrollPending;
+  // a guess in a stale PDF is not the spot yet
+  scrollPending = stale && m.score < need;
   if (scroll && (mr.top < 0 || mr.bottom > innerHeight)) {
     // a jump of more than a screen is worth returning from
     if (Math.abs(mr.top - innerHeight / 3) > innerHeight) remember();

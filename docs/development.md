@@ -16,6 +16,8 @@ build: see "Build from source" in `reference.md`
             give several runs different cases: 5 at once took 3 min on 6 cores
         - `LTXP_BIN` picks another binary, to check that
             a new case fails with the old release
+    - `typing_view.mjs`: while typing, the view stays at the text and
+        text the PDF shows never vanishes; needs `LTXP_CHROME`
     - `equivalence.mjs DIR MAIN [EDIT]`: preview equals
         `latexmk -lualatex -f`, initially and after edits/errors
         - `LTXP_TEST_DISK=1`: no editor; edits on disk, plus a `.bib` change

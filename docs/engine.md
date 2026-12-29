@@ -107,9 +107,9 @@ server-side engine
 - cold gens keep existing snapshots until their own replace them page by page
 - only events of the current gen count; older gens' snapshots are told to
     quit
-- snapshots ~4 MB each: above `LTXP_MAX_SNAPS` (400)
-    drop paragraph snapshots and keep page ends of pages divisible by
-    a doubling stride
+- snapshots ~4 MB each (plain text; ~50 MB with `acmart`):
+    above `LTXP_MAX_SNAPS` (400) drop paragraph snapshots and keep page ends of
+    pages divisible by a doubling stride
 - latency check: `test/latency.mjs DIR MAIN EDIT LINE [N]` types keys through
     the real server (`LTXP_VIEWER=1`: until the browser shows them;
     `LTXP_DEBUG=1`: timestamped engine events)

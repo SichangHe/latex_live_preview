@@ -12,8 +12,14 @@ served by `ltxp/src/http.rs` on `127.0.0.1` (`LTXP_PORT`, default random)
 - clicks go to `POST /click`
 
 composition
-- keeps the newest `done` and the newest `partial` PDF
-- page i shows the partial if it is newer and has page i, else the done PDF
+- keeps the newest `done` PDF and the newer `partial` ones that
+    have pages no newer one has
+- page i shows the newest PDF that has it
+    - so it never goes back to older text: a partial of
+        the next edit may not reach page i yet.
+        Before, only the newest partial was kept, and when
+        2 people typed at once,
+        new words vanished until a later PDF brought them back
 - so
     pages beyond a partial keep showing the previous done PDF until this gen
     finishes
@@ -66,6 +72,16 @@ opening at the cursor: the server keeps the last `ltxp/cursor` and
 reveals it when a viewer connects and on the first done PDF;
 the editor plugins send the cursor when the preview starts;
 the viewer replays a reveal that arrived before its first PDF loaded
+
+while typing, the PDF lacks the newest words, so their spot cannot be found yet
+- the server marks such a reveal `stale` and repeats it, with the same `id`,
+    with the first complete PDF that has the edit, as
+    a partial one may end before it
+- the viewer moves for a stale reveal only if at least half of
+    the context matches; else the view stays.
+    Before, a few typed words that also occur elsewhere, or
+    a wrong SyncTeX record, moved the view away
+- test: `node test/typing_view.mjs`
 
 status in the corner: follows the PDFs in use, not the last one loaded, since
 loads finish out of order

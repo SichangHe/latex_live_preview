@@ -19,8 +19,10 @@ export const viewer = {
   /** Whether to use PDF `gen` of `kind` (`done`|`partial`) with `nPages` pages. */
   loaded: (kind, gen, nPages) => w.v_loaded(KIND[kind], gen, nPages) === 1,
   nPages: () => w.v_n_pages(),
-  /** Which PDF shows page `i`: `done`, `partial` or null. */
-  source: (i) => ["done", "partial", null][w.v_source(i)],
+  /** Generation of the PDF that shows page `i`; -1 if none. */
+  source: (i) => w.v_source(i),
+  /** Whether PDF `gen` is still in use. */
+  uses: (gen) => w.v_uses(gen) !== 0,
   needsRedraw: (i) => w.v_needs_redraw(i) === 1,
   drawn: (i, gen) => w.v_drawn(i, gen),
   invalidate: () => w.v_invalidate(),

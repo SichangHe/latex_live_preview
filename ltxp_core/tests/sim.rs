@@ -3,7 +3,7 @@
 //! Each seed is one random run; after it settles, the newest PDF must match a fresh layout of
 //! the text, and every page in the viewer must show it. Replay one run with `SIM_SEED=n`;
 //! `SIM_RUNS` sets how many runs (default 3000).
-use ltxp_core::sched::{Action, Event, Kind, Pdf, Pid, Scheduler};
+use ltxp_core::sched::{Action, Event, Pdf, Pid, Scheduler};
 use ltxp_core::viewer::Viewer;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -69,8 +69,8 @@ struct World {
     sse: VecDeque<Pdf>,
     /// (steps left, pdf) of PDFs being fetched
     loading: Vec<(u32, Pdf)>,
-    done_doc: Option<Vec<Page>>,
-    partial_doc: Option<Vec<Page>>,
+    /// generation -> pages of the PDFs in use
+    docs: HashMap<u64, Vec<Page>>,
     shown: HashMap<u64, Page>,
     log: Vec<String>,
 }
@@ -93,8 +93,7 @@ impl World {
             viewer: Viewer::default(),
             sse: VecDeque::new(),
             loading: vec![],
-            done_doc: None,
-            partial_doc: None,
+            docs: HashMap::new(),
             shown: HashMap::new(),
             log: vec![],
         };
@@ -319,6 +318,9 @@ impl World {
 
     fn load(&mut self, pdf: Pdf) {
         let pages = self.pdfs[&pdf.dir].clone();
+        let before: Vec<_> = (1..=self.viewer.n_pages())
+            .map(|page| self.viewer.source(page))
+            .collect();
         let used = self
             .viewer
             .on_loaded(pdf.kind, pdf.generation, pages.len() as u64);
@@ -329,9 +331,19 @@ impl World {
             pages.len()
         ));
         if used {
-            match pdf.kind {
-                Kind::Done => self.done_doc = Some(pages),
-                Kind::Partial => self.partial_doc = Some(pages),
+            self.docs.insert(pdf.generation, pages);
+            self.docs.retain(|g, _| self.viewer.uses(*g));
+        }
+        for (i, old) in before.into_iter().enumerate() {
+            let new = self.viewer.source(i as u64 + 1);
+            if let (Some(old), Some(new)) = (old, new) {
+                assert!(
+                    new.generation >= old.generation,
+                    "page {} went back from gen {} to {}",
+                    i + 1,
+                    old.generation,
+                    new.generation
+                );
             }
         }
     }
@@ -344,12 +356,7 @@ impl World {
             .viewer
             .source(page)
             .expect("a page needing a redraw has a source");
-        let doc = if Some(src) == self.viewer.done {
-            &self.done_doc
-        } else {
-            &self.partial_doc
-        };
-        let content = doc.as_ref().expect("source is loaded")[page as usize - 1].clone();
+        let content = self.docs[&src.generation][page as usize - 1].clone();
         self.log.push(format!(
             "browser: draw page {page} from gen {}",
             src.generation
@@ -468,7 +475,11 @@ fn run(seed: u64) -> Result<(), String> {
         ));
     }
     let want = layout(&w.text);
-    let done = w.done_doc.clone().unwrap_or_default();
+    let done = w
+        .docs
+        .get(&w.sched.generation())
+        .cloned()
+        .unwrap_or_default();
     if w.viewer.done.map(|d| d.generation) != Some(w.sched.generation()) || done != want {
         return Err(format!(
             "newest PDF in viewer {:?} (gen {}) is not the text's layout {want:?}",
