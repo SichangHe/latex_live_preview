@@ -42,10 +42,10 @@ jobs:
           - { name: regressions 2, run: node test/regressions.mjs 2/4 }
           - { name: regressions 3, run: node test/regressions.mjs 3/4 }
           - { name: regressions 4, run: node test/regressions.mjs 4/4 }
-          - { name: viewer, run: node test/typing_view.mjs && node test/reconnect.mjs && node test/links.mjs }
-          - { name: clicks and cursor, run: node test/e2e.mjs test/multifile/main.tex && LTXP_E2E_MATH=1 node test/e2e.mjs test/math/main.tex }
-          - { name: oldest Neovim, nvim: v0.9.5/nvim-linux64, run: node test/regressions.mjs nvimSecondPaper nvimSharedFolder && node test/e2e.mjs test/multifile/main.tex }
-          - { name: VS Code, run: cd test/vscode && npm ci && xvfb-run -a node run.cjs }
+          - { name: viewer, run: node test/reconnect.mjs && node test/typing_view.mjs && node test/links.mjs }
+          - { name: clicks and cursor, run: node test/e2e.mjs && LTXP_E2E_MATH=1 node test/e2e.mjs test/math/main.tex }
+          - { name: oldest Neovim, nvim: v0.9.5/nvim-linux64, run: node test/regressions.mjs nvimSecondPaper nvimSharedFolder && node test/e2e.mjs }
+          - { name: VS Code, run: (cd editors/vscode && npm ci) && cd test/vscode && npm ci && xvfb-run -a node run.cjs }
           - { name: Emacs 30, run: node test/emacs/run.mjs }
           - { name: Emacs 29, run: EMACS_VERSION=29 node test/emacs/run.mjs }
     name: ${{ matrix.name }}

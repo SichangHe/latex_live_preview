@@ -51,7 +51,7 @@ async function waitFor(fn, ms, what) {
 
 await waitFor(() => fs.existsSync(sock) && lua("vim.bo.filetype") === "tex", 20000, "nvim up");
 await sleep(1500);
-if (lua("#vim.lsp.get_clients()") !== 0) fail("ltxp started without :LtxpPreview");
+if (lua("#(vim.lsp.get_clients or vim.lsp.get_active_clients)()") !== 0) fail("ltxp started without :LtxpPreview");
 // the preview must open at the cursor: put it on a line far into the file first
 const startLine = Math.floor(lua("vim.api.nvim_buf_line_count(0)") * 0.8);
 const startWord = fs.readFileSync(texFile, "utf8").split("\n")[startLine - 1].match(/(?<![\\A-Za-z])[A-Za-z]{5,}/)?.[0];

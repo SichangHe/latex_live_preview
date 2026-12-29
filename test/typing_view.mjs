@@ -120,6 +120,7 @@ const HOLDING_PDFJS = `
 import * as real from "/pdf.mjs?real";
 export * from "/pdf.mjs?real";
 window.nHeld = 0;
+window.nReleased = 0;
 export function getDocument(options) {
   return { promise: real.getDocument(options).promise.then((doc) => {
     const held = [];
@@ -132,7 +133,7 @@ export function getDocument(options) {
     };
     doc.destroy = () => {
       for (const fail of held) fail(new Error("PDF replaced"));
-      window.nReleased = (window.nReleased ?? 0) + held.length;
+      window.nReleased += held.length;
       return destroy();
     };
     return doc;
@@ -146,15 +147,27 @@ const markStays = (browser) => {
   return withPreview(browser, source, {}, async (page, send, uri) => {
     const line = lines.indexOf(BODY);
     const cursor = (character) => send({ method: "ltxp/cursor", params: { textDocument: { uri }, position: { line, character } } });
-    cursor(BODY.length);
-    await page.waitForFunction(() => document.querySelector('[data-page="2"] .marker.caret'), null, { timeout: 10000 });
-    await page.evaluate(() => (window.holdPage = 2));
     insert(send, uri, 2, { line, character: BODY.length }, TYPED);
     cursor(BODY.length + TYPED.length);
-    await page.waitForFunction(() => nHeld > 0 && document.querySelector('[data-page="2"] .textLayer')?.textContent.includes("Ana"), null, { timeout: 20000 });
+    const page2Has = (word) => page.waitForFunction((w) => {
+      const el = document.querySelector('[data-page="2"]');
+      return el.querySelector(".marker.caret") && el.querySelector(".textLayer").textContent.includes(w);
+    }, word, { timeout: 20000 });
+    await page2Has("Ana");
     await upToDate(page);
-    await page.evaluate(() => (window.holdPage = 0));
-    insert(send, uri, 3, { line: lines.length - 3, character: 0 }, "z");
+    await new Promise((r) => setTimeout(r, 1000));
+    // someone else writes below on the same page, which redraws it and places the mark again
+    await page.evaluate(() => (window.holdPage = 2));
+    insert(send, uri, 3, { line: line + 1, character: 0 }, "\nBelow.\n");
+    await page.waitForFunction(() => nHeld > 0 && document.querySelector('[data-page="2"] .textLayer').textContent.includes("Below"), null, { timeout: 20000 });
+    await upToDate(page);
+    await new Promise((r) => setTimeout(r, 1000));
+    // an edit on the last page replaces the PDF without redrawing this one
+    await page.evaluate(() => {
+      window.holdPage = 0;
+      window.nReleased = 0;
+    });
+    insert(send, uri, 4, { line: lines.length - 2 + 2, character: 0 }, "z");
     await page.waitForFunction(() => window.nReleased > 0, null, { timeout: 20000 });
     await upToDate(page);
     await new Promise((r) => setTimeout(r, 1000));

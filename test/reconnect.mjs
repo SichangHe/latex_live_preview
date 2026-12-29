@@ -43,7 +43,10 @@ try {
     const span = [...document.querySelectorAll('[data-page="7"] .textLayer span')].find(s => s.textContent.includes(word));
     const r = span?.getBoundingClientRect();
     return r && r.top >= 0 && r.bottom < innerHeight;
-  }, word, { timeout: 20000 });
+  }, word, { timeout: 20000 }).catch(async () => {
+    const at = await page.evaluate(() => [document.getElementById("status").textContent, scrollY, document.querySelector('[data-page="7"]')?.getBoundingClientRect().top, document.querySelector('[data-page="7"] .textLayer')?.textContent]);
+    throw new Error(`${word} not in view; status, scroll, top and text of page 7: ${JSON.stringify(at)}`);
+  });
   await page.goto(url);
   await last.waitFor();
   await page.keyboard.press("=");
