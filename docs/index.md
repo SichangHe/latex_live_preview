@@ -13,10 +13,12 @@ for users
 
 for developers
 - [ubiquitous-language.md](ubiquitous-language.md): terms, read first
-- [engine.md](engine.md): how edits recompile fast: saved TeX processes,
-    output isolation, reruns
+- [engine.md](engine.md): how edits recompile fast: saved TeX processes, with
+    [engine/processes.md](engine/processes.md) and
+    [engine/reruns.md](engine/reruns.md)
 - [sync.md](sync.md): exact jumps between source and PDF, both ways
 - [viewer.md](viewer.md): browser viewer
+- [editors.md](editors.md): past problems of the editor plugins
 - [development.md](development.md): tests, CI, release, uninstall, formatting
 
 code
