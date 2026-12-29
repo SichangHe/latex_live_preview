@@ -12,8 +12,8 @@ Read from the code, except where a measurement is named. LaTeX itself, its packa
     - cheap on a local disk, since the system keeps this in memory; avoid it on a network drive or in a folder with very many files
 - CPU: LaTeX runs only after a change: from the changed page on, or the whole document when that is impossible. A document that never settles is run again at most 5 times in a row. No limit on CPU use is set
     - when idle, the saved LaTeX processes sleep; one whose copy is compiling checks on it every 50 ms
-- memory: about 4 MB per saved state of LaTeX for plain text, about 50 MB with the ACM template; up to 400 of them (`LTXP_MAX_SNAPS`), plus the PDFs in `/dev/shm`. Total memory has no limit
-    - the 6-page sample paper of the ACM template (`acmart`, `sigconf.tex`): 2.7 GB in 54 processes; with `LTXP_MAX_SNAPS=10`, 0.75 GB in 7 (version 0.0.17, 1 run each, PSS)
+- memory: about 4 to 6 MB per saved state of LaTeX, on top of 1 LaTeX run (0.45 GB with the ACM template); up to 400 of them (`LTXP_MAX_SNAPS`), plus the PDFs in `/dev/shm`. Total memory has no limit
+    - the 6-page sample paper of the ACM template (`acmart`, `sigconf.tex`): 0.8 GB in 52 to 55 processes, at most 1.4 GB while LaTeX runs (version 0.0.18, 4 runs, PSS). Version 0.0.17 took 1.4 to 2.2 GB, at most 2.9 GB
     - a 460-page book took up to 3.6 GiB, and 2 cores for about 80 s until its references settled (measured)
 - measured on Linux with version 0.0.15 (Dec 2026), `ltxp FILE.tex`, no viewer open, plain text with only `amsmath`, 1 run each; memory is PSS of all processes. macOS was not measured
     - to measure again: run ltxp in its own `systemd-run --user --scope` and read that cgroup's `cgroup.procs`, `cpu.stat` and `memory.stat`. The saved LaTeX processes detach from ltxp, so walking its child processes misses them

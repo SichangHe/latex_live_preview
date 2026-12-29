@@ -35,7 +35,7 @@ To remove ltxp and everything its installer set up, run `ltxp uninstall`.
 ## Is it for you?
 
 - It compiles with LuaLaTeX. Most templates work, but those that need pdfTeX show errors.
-- Long documents and large templates use memory: about 0.4 GB for 120 pages of plain text, but 2.7 GB for a 6-page paper in the ACM template ([measurements](resource_usage.md)). To use less, set `LTXP_MAX_SNAPS=10` in the environment: 0.75 GB for that ACM paper, but some edits take longer to show.
+- Long documents and large templates use memory: about 0.4 GB for 120 pages of plain text, and 0.8 GB for a 6-page paper in the ACM template, for a moment 1.4 GB ([measurements](resource_usage.md)).
 - It does not run on Windows, except inside WSL.
 
 ## Why it is fast
