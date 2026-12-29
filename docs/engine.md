@@ -104,12 +104,16 @@ server-side engine
         its forks share that stderr
     - parked snapshots reap their clones while polling for commands, so
         a dead one cannot linger as a zombie and look alive
-- cold gens keep existing snapshots until their own replace them page by page
+- cold gens keep existing snapshots until they have passed them, then
+    drop them
+    - one left over keeps the memory of its whole run, 0.45 GB with `acmart`
+- before the first snapshot the driver collects Lua garbage: later,
+    a collection makes the kernel copy the heap that the snapshots share
 - only events of the current gen count; older gens' snapshots are told to
     quit
-- snapshots ~4 MB each (plain text; ~50 MB with `acmart`):
-    above `LTXP_MAX_SNAPS` (400) drop paragraph snapshots and keep page ends of
-    pages divisible by a doubling stride
+- snapshots ~4 to 6 MB each: above `LTXP_MAX_SNAPS` (400)
+    drop paragraph snapshots and keep page ends of pages divisible by
+    a doubling stride
 - latency check: `test/latency.mjs DIR MAIN EDIT LINE [N]` types keys through
     the real server (`LTXP_VIEWER=1`: until the browser shows them;
     `LTXP_DEBUG=1`: timestamped engine events)
