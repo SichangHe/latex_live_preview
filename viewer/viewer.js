@@ -441,6 +441,8 @@ function connect() {
   es.onopen = () => {
     // A restarted server reuses generation numbers and PDF URLs.
     if (connectedOnce) {
+      // Until it is gone, this page would load the new PDFs and use up the position saved for them.
+      es.close();
       history.replaceState({ userZoom, position: here() }, "");
       return location.reload();
     }

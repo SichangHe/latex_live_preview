@@ -58,8 +58,23 @@ try {
   server.kill("SIGKILL");
   await exit;
   await page.locator("#status").filter({ hasText: "disconnected" }).waitFor();
-  write("restartedword");
+  // hold the reload while the restarted server gets past the PDFs the old page knows: the old page
+  // still runs, and must not use up the saved position
+  const reloading = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route(url, async (route) => {
+    reloading.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  write("firstword");
   await start(new URL(url).port);
+  await reloading.promise;
+  for (const word of ["secondword", "thirdword", "restartedword"]) {
+    write(word);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  release.resolve();
   await shows("restartedword");
   if ((await last.boundingBox()).width < 800) throw new Error("lost zoom");
   console.log("reconnected on page 7");

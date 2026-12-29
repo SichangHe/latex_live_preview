@@ -96,4 +96,6 @@ PDFs are replaced at any moment: whatever awaits must expect it
 - a server message can overtake the PDF it is about, as PDFs load slowly:
     compare its `gen` with that of the loaded PDF
 - a restarted server uses the same generation numbers and URLs again, so
-    the page reloads on reconnecting
+    the page reloads on reconnecting, and stops listening first:
+    until it is gone, a new PDF would use up the saved position.
+    Test: `reconnect.mjs`
