@@ -95,3 +95,7 @@ build: see "Build from source" in `reference.md`
     `fmtm --staged` formats `docs/` before each commit
     - "Invalid cross-device link" (a worktree on another disk than `.git`):
         the commit is formatted, your files are not; run `git checkout -- docs`
+- demo video in the README: files of the GitHub release `demo-videos`;
+    replace them there with `gh release upload demo-videos FILE --clobber`
+    - it must never be the "latest" release (`--latest=false`), as
+        `install.sh` downloads from there
