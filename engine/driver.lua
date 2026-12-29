@@ -166,6 +166,7 @@ local function become(dir, msg)
   exit_msg = msg
 end
 
+local gc_paused = false
 --- Snapshot: park on a FIFO; each `go GEN` forks a clone that resumes as generation GEN
 --- with fresh source content; `quit` ends the snapshot. The clone pauses Lua GC until its
 --- first new page is out: a collection touches the whole inherited heap, making the kernel
@@ -186,6 +187,7 @@ local function park()
     end
     if new_gen and child == 0 then
       collectgarbage("stop")
+      gc_paused = true
       gen, start_page, last_finish_s = tonumber(new_gen), page, 0
       local dir = run_dir .. "/g" .. gen
       become(dir, "done " .. dir)
@@ -226,15 +228,23 @@ end, "ltxp.buildpage_filter")
 
 --- Snapshot "page 0", taken once the preamble is done (LaTeX's `begindocument/end` hook), so
 --- edits on page 1 skip the preamble, which is most of the work for short documents.
+--- Collects garbage first (0.09 s with `acmart`): later, a collection makes the kernel copy the
+--- heap that the snapshots share (0.28 GB with `acmart`).
 function ltxp_snapshot_begin_document()
-  if page == 0 and start_page == 0 then maybe_snapshot(true) end
+  if page ~= 0 or start_page ~= 0 then return end
+  collectgarbage("collect")
+  maybe_snapshot(true)
 end
 
 luatexbase.add_to_callback("finish_pdfpage", function(shipping)
   -- Also called for form XObjects (embedded PDF figures, saved boxes); only pages count.
   if not shipping then return shipping end
   page = page + 1
-  if page == start_page + 2 then collectgarbage("restart") end
+  -- `restart` also begins a collection, so a run that did not pause the GC must not call it
+  if gc_paused and page == start_page + 2 then
+    gc_paused = false
+    collectgarbage("restart")
+  end
   maybe_snapshot(true)
   local now = os.gettimeofday()
   if page > start_page and now - last_finish_s >= FINISH_GAP_S then

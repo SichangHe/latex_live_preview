@@ -95,6 +95,8 @@ pub struct Scheduler<F> {
     max_snaps: usize,
     stride: u64,
     generation: Gen,
+    /// latest generation compiled from scratch
+    cold_generation: Gen,
     first_changed: u64,
     /// a done PDF was delivered since `first_changed` was last reset
     delivered: bool,
@@ -161,6 +163,7 @@ impl<F: Eq + Hash + Clone> Scheduler<F> {
             max_snaps: max_snaps.max(1),
             stride: 1,
             generation: 0,
+            cold_generation: 0,
             first_changed: 1,
             delivered: true,
             seed_of: HashMap::new(),
@@ -212,6 +215,17 @@ impl<F: Eq + Hash + Clone> Scheduler<F> {
         out.push(Action::Quit { pid: s.pid });
     }
 
+    /// Drops snapshots up to `key` of runs before the latest cold one, which has now passed them.
+    /// A single one left over keeps the memory of its whole run (0.45 GB with `acmart`).
+    fn drop_outdated(&mut self, key: SnapKey, out: &mut Vec<Action>) {
+        for i in (0..self.snaps.len()).rev() {
+            let (k, s) = &self.snaps[i];
+            if *k <= key && s.generation < self.cold_generation {
+                self.drop_snap_at(i, out);
+            }
+        }
+    }
+
     fn kill_running(&mut self, out: &mut Vec<Action>) {
         out.extend(self.running.drain(..).map(|pid| Action::Kill { pid }));
     }
@@ -228,6 +242,7 @@ impl<F: Eq + Hash + Clone> Scheduler<F> {
         self.kill_running(&mut out);
         self.awaiting = None;
         self.generation += 1;
+        self.cold_generation = self.generation;
         self.change_from(1);
         if seed.is_none() {
             self.stride = 1;
@@ -361,6 +376,9 @@ impl<F: Eq + Hash + Clone> Scheduler<F> {
                     }
                     Err(i) => self.snaps.insert(i, ((page, sub), snap)),
                 }
+                if ev_gen == self.cold_generation {
+                    self.drop_outdated((page, sub), &mut out);
+                }
                 while self.snaps.len() > self.max_snaps && self.stride < u64::MAX / 2 {
                     self.stride *= 2;
                     for i in (0..self.snaps.len()).rev() {
@@ -385,6 +403,9 @@ impl<F: Eq + Hash + Clone> Scheduler<F> {
                 let p = pdf(self, Kind::Done, dir);
                 self.delivered = true;
                 self.running.clear();
+                if ev_gen == self.cold_generation {
+                    self.drop_outdated((u64::MAX, u64::MAX), &mut out);
+                }
                 let live: Vec<Gen> = self.snaps.iter().map(|(_, s)| s.generation).collect();
                 let cur = self.generation;
                 self.seed_of.retain(|g, _| *g == cur || live.contains(g));

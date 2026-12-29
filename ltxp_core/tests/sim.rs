@@ -64,6 +64,8 @@ struct World {
     pdfs: HashMap<String, Vec<Page>>,
     next_dir: u64,
     sched: Scheduler<u8>,
+    /// generation of the latest `StartCold`
+    cold: u64,
     // the browser
     viewer: Viewer,
     sse: VecDeque<Pdf>,
@@ -90,6 +92,7 @@ impl World {
             pdfs: HashMap::new(),
             next_dir: 0,
             sched: Scheduler::new(MAX_SNAPS),
+            cold: 0,
             viewer: Viewer::default(),
             sse: VecDeque::new(),
             loading: vec![],
@@ -152,6 +155,7 @@ impl World {
                     self.running.remove(&pid);
                 }
                 Action::StartCold { generation, .. } => {
+                    self.cold = generation;
                     let pid = self.pid();
                     let p = Proc {
                         generation,
@@ -508,6 +512,14 @@ fn run(seed: u64) -> Result<(), String> {
                 w.shown.get(&page)
             ));
         }
+    }
+    if w.sched.generation() == w.cold
+        && let Some(p) = w.parked.values().find(|p| p.generation < w.cold)
+    {
+        return Err(format!(
+            "a snapshot of gen {} outlives the complete cold gen {}",
+            p.generation, w.cold
+        ));
     }
     let mut tracked = w.sched.snap_pids();
     tracked.retain(|p| !w.dead.contains(p));
