@@ -75,7 +75,8 @@ the pages after your edit are still being typeset, then "up to date", or
 
 - `LTXP_PORT`: port of the preview (default: random)
 - `LTXP_MAX_SNAPS`: saved LaTeX processes to keep (default 400, about 4 MB of
-    memory each). Fewer saves memory but makes some edits slower.
+    memory each for plain text, 50 MB with the ACM template).
+    Fewer saves memory but makes some edits slower.
 
 ## Limits
 
