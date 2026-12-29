@@ -1,4 +1,3 @@
-// 🧑 "Can we resolve hyperlinks in the viewer? a popup preview of linked-to place like Sioyek does may also be nice"
 /** PDF links over each page: internal links (\ref, \cite, table of contents) jump within the
  * preview and show a popup of their target on hover; web links open in a new tab. */
 
@@ -38,7 +37,7 @@ function hideSoon() {
   leaveTimer = setTimeout(hidePopup, LEAVE_MS);
 }
 
-// 🧑 "Table labels are beneath tables. Not above. As a result, we may need to ... enable that to be scrollable."
+// Captions can stand below their table, so the popup must scroll up to the table.
 /** Shows the whole target page in a scrollable popup near the mouse, scrolled so the target
  * sits a third of the way down: a table above its caption (the link target) is a scroll up. */
 async function showPopup(doc, target, ev) {
@@ -62,7 +61,6 @@ async function showPopup(doc, target, ev) {
   popup.addEventListener("mouseenter", () => clearTimeout(leaveTimer));
   popup.addEventListener("mouseleave", hideSoon);
   document.body.append(popup);
-  // 🧑 "For the table, maybe we should intelligently, look upwards instead."
   // A caption below its float (tables, figures): the link lands on the caption, so show what
   // is above it; otherwise show the target near the top.
   const above = await isCaption(page, target.top).catch(() => false);

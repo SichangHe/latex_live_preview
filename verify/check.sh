@@ -1,10 +1,10 @@
 #!/bin/sh
 # Checks every `verus!` specification in ltxp_core with `cargo verus`, in a container built
 # from verify/Dockerfile (the prebuilt Verus needs glibc 2.39). Exit status 0 means all verified.
-# Env: VERUS_DIR, an unpacked Verus release (default: release 0.2026.11.22, matching the `vstd`
-# crate version in ltxp_core/Cargo.toml).
+# Env: VERUS_DIR, an unpacked Verus release (required; use release 0.2026.11.22, matching
+# the `vstd` crate version in ltxp_core/Cargo.toml).
 set -eu
-verus_dir=${VERUS_DIR:-/ssd1/sichangheagent/.tools/verus-0.2026.11.22/verus-x86-linux}
+verus_dir=${VERUS_DIR:?set it to an unpacked Verus release 0.2026.11.22}
 root=$(cd "$(dirname "$0")/.." && pwd)
 docker image inspect ltxp-verus >/dev/null 2>&1 || docker build -q -t ltxp-verus "$root/verify" >/dev/null
 mkdir -p "$root/target/verus-home"

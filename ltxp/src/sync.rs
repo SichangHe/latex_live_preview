@@ -11,7 +11,7 @@ use std::process::Command;
 const WINDOW_LINES: usize = 6;
 /// Letters of context on each side of a spot; long enough to skip past a formula and still match.
 const CONTEXT_CHARS: usize = 80;
-// 🧑 "if you cannot find where a thing is, you look forward and backward to find things you can indeed map back"
+// A spot that has no match of its own maps through the nearest text before or after it.
 /// Most letters to skip on each side of a spot whose own letters have no match (math, symbols).
 const ANCHOR_SKIP: usize = 60;
 /// Below this fraction of context letters matched near the SyncTeX line, search the file.
@@ -66,7 +66,7 @@ pub fn is_system_file(file: &Path) -> bool {
     s.contains("/texmf") || s.contains("/texlive/") || s.contains("/TeX/")
 }
 
-// 🧑 "clicking on the preview would teleport. The editor cursor at exactly the correct spot, as opposed to teleporting nearby."
+// A click must put the editor's cursor at the exact character, not only near it.
 /// PDF point to (file, line, UTF-16 column); `read_text(file)` gives the current source.
 pub fn inverse(
     c: &Click,

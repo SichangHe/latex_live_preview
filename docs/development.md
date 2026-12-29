@@ -28,7 +28,7 @@ build: see "Build from source" in `reference.md`
     - `vscode/run.cjs` (under `xvfb-run -a`), `emacs/run.mjs`
         (docker `silex/emacs:30`): typing, cursor → preview,
         click → exact cursor in real VS Code and Emacs
-- correctness (🧑 "simulation tests and Verus specs in place of unit tests")
+- correctness: simulations and Verus specs, not unit tests
     - `ltxp_core/tests/sim.rs`: seeded simulation of TeX processes,
         the event pipe, edits, crashing snapshots and a browser loading PDFs in
         any order; after each run settles,
@@ -42,8 +42,7 @@ build: see "Build from source" in `reference.md`
         `pick_resume`, `mark_changed`, `keeps`, `differs`, `source_for`,
         `rerun_decision`, `disk_change`); `verify/check.sh` runs `cargo verus`
         in a container (prebuilt Verus needs glibc 2.39)
-- traps in testing (for our own machines, see also `docs/testing-ltxp.md` in
-    the private repo with the browser editor)
+- traps in testing
     - CI runs only the simulations, the proofs, clippy, `equivalence.mjs` and
         an install. Run the other tests by hand before a release
     - a copied `ltxp` binary needs `libltxpfork.so` beside it, else

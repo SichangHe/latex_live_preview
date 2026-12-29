@@ -69,8 +69,8 @@ confidence
     runs click/cursor checks on a real paper, using words unique in
     its source and PDF
 
-nothing matches at the spot (🧑 "if you cannot find where a thing is,
-you look forward and backward to find things you can indeed map back")
+nothing matches at the spot (math, symbols, figures):
+the nearest text before or after it that does match gives the place
 - math, symbols and figures render glyphs whose letters differ from
     the source's
 - `anchored_split` (`ltxp_core/src/text.rs`): if the exact match is too weak,
@@ -86,8 +86,7 @@ you look forward and backward to find things you can indeed map back")
     plus 11 SyncTeX-box fallbacks); click on a formula → editor lands in
     it 29/30
 
-macros (🧑 "Is it also possible that you can resolve macros?
-Or just ignore them")
+macros: those without arguments are expanded, the others ignored
 - `collect_macros`:
     argument-free `\newcommand`/`\renewcommand`/`\providecommand`/`\def`
     text macros from all project inputs, refreshed on each done PDF;
@@ -96,7 +95,7 @@ Or just ignore them")
     what still mismatches falls to the anchoring above
 
 wrong file from SyncTeX: at boundaries between macro arguments (e.g.
-`\shagentdel{...}\shagentadd{...}`) SyncTeX can name an unrelated file;
+`\removed{...}\added{...}`) SyncTeX can name an unrelated file;
 clicks also query points 30 and 80 pt to each side on the same line, and
 keep the candidate (file, line) whose source best matches the clicked letters
 

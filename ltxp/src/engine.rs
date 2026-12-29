@@ -490,7 +490,7 @@ impl Engine {
         }
     }
 
-    // 🧑 "This also needs to work for very long documents. So you need incremental change support."
+    // Long documents must stay fast: only what follows a change is compiled again.
     /// Recompiles after `file` changed from 1-based `line` on.
     /// Costs 1 core, in the background, for all pages from the change to the end; a change
     /// before the first snapshot costs as much as `cold`.

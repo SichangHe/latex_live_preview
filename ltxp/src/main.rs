@@ -1,4 +1,3 @@
-// 🧑 "Layout using. Latex engine, but display using a web browser. Doing some sort of. Language server or editor plugin. Ideally, mainly language server."
 //! `ltxp`: instant LaTeX preview language server with a browser viewer; see `docs/index.md`.
 //! One actor thread (`Server`) owns all state; stdin, the engine's event FIFO, HTTP
 //! connections, inotify, timers and SyncTeX workers send it `Msg`s.
@@ -428,7 +427,7 @@ impl Server {
                 };
                 if s.write_all(replay.as_bytes()).is_ok() {
                     p.clients.push(s);
-                    // 🧑 "When the preview first opens, it is not synchronized to the cursor position, which it should."
+                    // A preview that just opened must show the place of the editor's cursor.
                     if let Some((uri, pos)) = self.cursor.clone() {
                         self.reveal(&uri, &pos, None);
                     }
