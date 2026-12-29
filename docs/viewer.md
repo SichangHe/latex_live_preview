@@ -92,12 +92,10 @@ PDFs are replaced at any moment: whatever awaits must expect it
 - reading a page's text fails if its PDF was replaced meanwhile.
     Read it again from the new one: taken as "no match",
     it put the cursor's mark on another page
-    - no automated test: reproduced only by making `pageContent`
-        reject the first read of 1 page of each done PDF and
-        replacing its entry in `docs`.
-        That this caused the 2 marks seen after a typed space is likely,
-        not proven
+    - test: `typing_view.mjs`, "a PDF replaced while it is read"
 - a server message can overtake the PDF it is about, as PDFs load slowly:
     compare its `gen` with that of the loaded PDF
 - a restarted server uses the same generation numbers and URLs again, so
-    the page reloads on reconnecting
+    the page reloads on reconnecting, and stops listening first:
+    until it is gone, a new PDF would use up the saved position.
+    Test: `reconnect.mjs`

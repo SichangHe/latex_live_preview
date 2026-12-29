@@ -1,6 +1,6 @@
 /** Regression tests against the real `ltxp` and LuaLaTeX.
- * Usage: node test/regressions.mjs [CASE...]; needs `pdftotext` and `nvim`; `LTXP_BIN` overrides
- * the binary.
+ * Usage: node test/regressions.mjs [CASE... | I/N]; `2/4` runs the second of 4 parts. Needs
+ * `pdftotext` and `nvim`; `LTXP_BIN` overrides the binary.
  * Prints only failures and one summary line. */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -9,13 +9,19 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { BIN } from "./bin.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const BIN = process.env.LTXP_BIN ?? path.join(ROOT, "target/release/ltxp");
 /** Longest wait for anything a test expects. */
 const WAIT_MS = Number(process.env.LTXP_TEST_WAIT_MS ?? 40_000);
 /** Quiet time after which no compile is taken to be running; more on slow machines. */
 const SETTLE_MS = Number(process.env.LTXP_TEST_SETTLE_MS ?? 3000);
+/** Longest time for one case, so that one that hangs is named. */
+const CASE_MS = 6 * WAIT_MS;
+/** Longest time for a server to end when told to. */
+const STOP_MS = 20_000;
+/** Longest time for one short command, as a blocking call stops the timers above. */
+const COMMAND_MS = 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function until(what, get, ms = WAIT_MS) {
@@ -88,7 +94,7 @@ class Viewer {
     const pdf = this.scratch;
     fs.writeFileSync(pdf, data);
     try {
-      return execFileSync("pdftotext", [pdf, "-"], { stdio: ["ignore", "pipe", "ignore"] }).toString();
+      return execFileSync("pdftotext", [pdf, "-"], { timeout: COMMAND_MS, stdio: ["ignore", "pipe", "ignore"] }).toString();
     } catch {
       return null;
     }
@@ -219,12 +225,19 @@ class Preview {
     this.viewer?.sse.destroy();
     const exited = new Promise((r) => (this.server.exitCode === null && this.server.signalCode === null ? this.server.once("exit", r) : r()));
     this.server.kill("SIGTERM");
+    const stuck = setTimeout(() => {
+      n_stuck++;
+      console.log(`FAIL a server ignored SIGTERM for ${STOP_MS / 1000} s; its log ends:\n${this.stderr.slice(-2000)}`);
+      this.server.kill("SIGKILL");
+    }, STOP_MS);
     await exited;
+    clearTimeout(stuck);
     this.folder.stop();
   }
 }
 
 const CASES = {};
+let n_stuck = 0;
 
 /** A viewer connecting after a finished compile must not see a stale partial last. */
 CASES.replay = async () => {
@@ -466,8 +479,8 @@ vim.ui.open = function(url) vim.g.opened = url return {} end
 require("ltxp").setup({ cmd = { ${JSON.stringify(BIN)} } })`,
   });
   const sock = p.path(".nvim.sock");
-  const nvim = spawn("nvim", ["--headless", "--listen", sock, "-u", p.path("init.lua")], { cwd: p.dir, stdio: "ignore" });
-  const remote = (expr) => execFileSync("nvim", ["--server", sock, "--remote-expr", expr], { stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
+  const nvim = spawn("nvim", ["--headless", "-n", "--listen", sock, "-u", p.path("init.lua")], { cwd: p.dir, stdio: "ignore" });
+  const remote = (expr) => execFileSync("nvim", ["--server", sock, "--remote-expr", expr], { timeout: COMMAND_MS, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
   const viewers = [];
   const preview = async (rel) => {
     remote(`execute("let g:opened = '' | edit ${p.path(rel)} | LtxpPreview")`);
@@ -596,6 +609,20 @@ CASES.includeSubfolder = async () => {
   await p.shows("the edit, reference and citation", complete("deltaword"));
 };
 
+/** Saved boxes and embedded figures are not pages: an edit must not claim that only pages after
+ * the edited one changed, or the viewer keeps showing the old page. */
+CASES.boxesAreNotPages = async () => {
+  const boxes = "\\setbox0\\hbox{box}\\saveboxresource0 \\useboxresource\\lastsavedboxresourceindex ".repeat(3);
+  const p = new Preview({ "main.tex": tex(`${boxes}first\\newpage\nalphaword\\newpage\nthird`) });
+  p.open("main.tex");
+  await p.shows(null, "alphaword");
+  await p.settled();
+  p.editLine("main.tex", 3, "alphaword\\newpage", "bravoword\\newpage");
+  await p.shows(null, "bravoword");
+  const { firstChanged } = p.viewer.done;
+  if (firstChanged !== 2) throw new Error(`the edit on page 2 was announced as page ${firstChanged}`);
+};
+
 /** An incremental compile keeps the bibliography and table of contents, without a full one. */
 CASES.incrementalKeepsAux = async () => {
   const body = "Abstract alphaword \\cite{knuth}.\n\n\\tableofcontents\n\\section{Headingword}\nText.\n\\bibliographystyle{plain}\n\\bibliography{refs}";
@@ -687,7 +714,7 @@ CASES.uninstallNvimLines = async () => {
     fs.mkdirSync(path.dirname(bin), { recursive: true });
     fs.copyFileSync(BIN, bin);
     // no PATH, so that it cannot find the real VS Code
-    const r = spawnSync(bin, ["uninstall", "--yes"], { env: { HOME: home.dir }, encoding: "utf8" });
+    const r = spawnSync(bin, ["uninstall", "--yes"], { env: { HOME: home.dir }, timeout: COMMAND_MS, encoding: "utf8" });
     const left = fs.readFileSync(home.path(".config/nvim/init.lua"), "utf8");
     if (r.status !== 0 || left !== "vim.o.number = true\nvim.o.wrap = false\nrequire(\"ltxp\").setup({}); other()\n" || !r.stdout.includes("init.lua:3: require")) throw new Error(`${r.stdout}${r.stderr}${left}`);
   } finally {
@@ -931,17 +958,25 @@ for (const tool of ["pdftotext", "nvim"]) {
     process.exit(1);
   }
 }
-const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(CASES);
+const part = /^(\d+)\/(\d+)$/.exec(process.argv[2] ?? "1/1");
+const names = part ? Object.keys(CASES).filter((_, i) => i % Number(part[2]) === Number(part[1]) - 1) : process.argv.slice(2);
+if (!names.length) throw new Error(`no cases in part ${process.argv[2]}`);
 let n_failed = 0;
 for (const name of names) {
+  let limit;
   try {
-    await CASES[name]();
+    await Promise.race([
+      CASES[name](),
+      new Promise((_, fail) => { limit = setTimeout(() => fail(new Error(`still running after ${CASE_MS / 1000} s`)), CASE_MS); }),
+    ]);
   } catch (e) {
     n_failed++;
     console.log(`FAIL ${name}: ${e.message}`);
     if (process.env.LTXP_TEST_LOG) for (const p of Preview.all) console.log(p.stderr.slice(-4000));
+  } finally {
+    clearTimeout(limit);
   }
   for (const p of Preview.all.splice(0)) await p.stop();
 }
 console.log(`${names.length - n_failed}/${names.length} passed`);
-process.exit(n_failed ? 1 : 0);
+process.exit(n_failed || n_stuck ? 1 : 0);

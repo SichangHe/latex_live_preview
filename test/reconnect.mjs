@@ -5,8 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { BIN, CHROME } from "./bin.mjs";
 
-const browser = await chromium.launch({ executablePath: process.env.LTXP_CHROME });
+const browser = await chromium.launch({ executablePath: CHROME });
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-reconnect-"));
 const file = path.join(dir, "main.tex");
 const write = (word) => fs.writeFileSync(file, `\\documentclass{article}
@@ -16,7 +17,7 @@ ${"earlierpage\\newpage ".repeat(6)}${word}
 `);
 let server;
 async function start(port) {
-  server = spawn(process.env.LTXP_BIN ?? path.resolve(import.meta.dirname, "../target/release/ltxp"), [file], {
+  server = spawn(BIN, [file], {
     env: { ...process.env, LTXP_PORT: port, PATH: `${dir}:${process.env.PATH}` },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -42,7 +43,10 @@ try {
     const span = [...document.querySelectorAll('[data-page="7"] .textLayer span')].find(s => s.textContent.includes(word));
     const r = span?.getBoundingClientRect();
     return r && r.top >= 0 && r.bottom < innerHeight;
-  }, word, { timeout: 20000 });
+  }, word, { timeout: 20000 }).catch(async () => {
+    const at = await page.evaluate(() => [document.getElementById("status").textContent, scrollY, document.querySelector('[data-page="7"]')?.getBoundingClientRect().top, document.querySelector('[data-page="7"] .textLayer')?.textContent]);
+    throw new Error(`${word} not in view; status, scroll, top and text of page 7: ${JSON.stringify(at)}`);
+  });
   await page.goto(url);
   await last.waitFor();
   await page.keyboard.press("=");
@@ -54,8 +58,23 @@ try {
   server.kill("SIGKILL");
   await exit;
   await page.locator("#status").filter({ hasText: "disconnected" }).waitFor();
-  write("restartedword");
+  // hold the reload while the restarted server gets past the PDFs the old page knows: the old page
+  // still runs, and must not use up the saved position
+  const reloading = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route(url, async (route) => {
+    reloading.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  write("firstword");
   await start(new URL(url).port);
+  await reloading.promise;
+  for (const word of ["secondword", "thirdword", "restartedword"]) {
+    write(word);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  release.resolve();
   await shows("restartedword");
   if ((await last.boundingBox()).width < 800) throw new Error("lost zoom");
   console.log("reconnected on page 7");

@@ -155,6 +155,7 @@ fn unrecorded_edits() -> Vec<Step> {
     out
 }
 
+#[expect(clippy::disallowed_methods, reason = "the installer recorded this path")]
 fn run(step: &Step) -> Result<(), String> {
     match step {
         Step::Path(p) if p.is_dir() => std::fs::remove_dir_all(p).map_err(|e| e.to_string()),

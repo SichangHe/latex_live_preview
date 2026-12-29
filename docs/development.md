@@ -3,21 +3,26 @@
 
 build: see "Build from source" in `reference.md`
 
+- CI runs every test below except `latency.mjs`, `templates.sh` and
+    the default run of `equivalence.mjs` on Linux; `release.yml`
+    publishes nothing until all of CI passed on the tag
 - tests: `../test/` (Node + Playwright, test-only: `cd test && npm install`);
     build first with `cargo build --release`
+    - all take the binary and browser from `bin.mjs`: `LTXP_BIN`
+        picks another binary, e.g.
+        an old release, to check that a new case fails with it; `LTXP_CHROME`:
+        path of Chrome
+    - `versions.sh`: the version is the same in all 4 files
     - `e2e.mjs`: Neovim + `ltxp` + Chromium; typing latency, click and
         cursor accuracy
-        - `LTXP_CHROME`: path of Chrome; it runs `target/release/ltxp`
         - `LTXP_E2E_MATH=1 node test/e2e.mjs test/math/main.tex`: clicks in
             formulas; run it after any change to click matching
     - `regressions.mjs [CASE...]`: one case per fixed bug, on
         the real server and LuaLaTeX (needs `pdftotext`, `nvim`)
         - one after another they take about 6 min; to go faster,
-            give several runs different cases: 5 at once took 3 min on 6 cores
-        - `LTXP_BIN` picks another binary, to check that
-            a new case fails with the old release
+            give several runs different parts, e.g. `2/4`
     - `typing_view.mjs`: while typing, the view stays at the text and
-        text the PDF shows never vanishes; needs `LTXP_CHROME`
+        text the PDF shows never vanishes
     - `equivalence.mjs DIR MAIN [EDIT]`: preview equals
         `latexmk -lualatex -f`, initially and after edits/errors
         - `LTXP_TEST_DISK=1`: no editor; edits on disk, plus a `.bib` change
@@ -45,27 +50,24 @@ build: see "Build from source" in `reference.md`
         `rerun_decision`, `disk_change`); `verify/check.sh` runs `cargo verus`
         in a container (prebuilt Verus needs glibc 2.39)
 - traps in testing
-    - CI runs only the simulations, the proofs, clippy, `equivalence.mjs` and
-        an install. Run the other tests by hand before a release
-    - a copied `ltxp` binary needs `libltxpfork.so` beside it, else
-        it ends at once and a test that waits for it hangs
-    - only `regressions.mjs`, `typing_view.mjs` and `reconnect.mjs`
-        heed `LTXP_BIN`; the others would silently test `target/release/ltxp`
-        again
+    - `equivalence.mjs` on the publishers' samples (`templates.sh`) is not in
+        CI, as it downloads them: run it by hand before a release
     - `e2e.mjs` that ends without a message may be out of memory:
         3 GB was once too little, but enough with version 0.0.17
-    - pass `e2e.mjs` a main file: with `multifile/chap.tex` it reports 0/0
     - slow machine: raise `LTXP_TEST_WAIT_MS` and `LTXP_TEST_SETTLE_MS`;
         a Mac was once quiet for 15 s between 2 runs.
         Wait for events, not for a time
-    - `retry_partial_cleanup` failed once in a parallel run, cause unknown
+    - run `cargo test -p ltxp` with `--test-threads=1`, as CI does:
+        `retry_partial_cleanup` failed once beside other tests, cause unknown
+    - `regressions.mjs 2/4` hung once in CI, with `ltxp` and
+        its 2 helpers alive but no LaTeX; cause unknown, 84 more runs passed.
+        A case or server that hangs is now stopped and named, with the end of
+        its log
     - a test for a race must fail with the old release (`LTXP_BIN`):
         short documents finish before partial PDFs matter, so make pages slow,
         as `typing_view.mjs` does
     - Emacs without Docker: run a copy of `emacs/run.mjs` that
         starts the local Emacs
-    - Neovim killed in a test leaves a swap file that disturbs the next run:
-        end it with `:qa!`
 - try a change of the viewer without building: let Playwright's `page.route`
     serve your `viewer.js`.
     The binary must be of the same version, as `core.js` and `core.wasm`
@@ -73,14 +75,14 @@ build: see "Build from source" in `reference.md`
 - measure memory only once LaTeX is quiet for 10 s, several times:
     1 paper gave 1.4 to 2.9 GB. How: `../resource_usage.md`
 - CI (`ci.yml`)
-    - Linux: simulation test, Verus proofs
-    - macOS: clippy, equivalence in editor and disk modes;
-        installs the latest release and compiles
-    - macOS has its own warnings and paths: before pushing to main,
-        push a branch and run `gh workflow run ci.yml --ref BRANCH`
+    - macOS has its own warnings and paths, and Linux runs all the tests:
+        before pushing to main, push a branch and run
+        `gh workflow run ci.yml --ref BRANCH`
+    - `../clippy.toml` forbids killing by PID and removing folders:
+        a new place that must do so says why in an `expect`
 - to release: same version in `Cargo.toml`, `Cargo.lock`,
-    `editors/emacs/ltxp.el` and `editors/vscode/package.json`; push, wait for
-    CI, then push the tag and write the release notes
+    `editors/emacs/ltxp.el` and `editors/vscode/package.json` (`versions.sh`
+    checks); push, push the tag, and write the release notes once it is out
 - release: `.github/workflows/release.yml` builds Linux and macOS (x86_64,
     aarch64) tarballs and `ltxp.vsix` on `v*` tags; `install.sh`
     installs the latest and sets up chosen editors
@@ -96,5 +98,5 @@ build: see "Build from source" in `reference.md`
         the commit is formatted, your files are not; run `git checkout -- docs`
 - demo video in the README: files of the GitHub release `demo-videos`;
     replace them there with `gh release upload demo-videos FILE --clobber`
-    - it must never be the "latest" release (`--latest=false`), as
+    - it is marked as a pre-release, which GitHub never makes the "latest":
         `install.sh` downloads from there

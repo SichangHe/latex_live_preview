@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 jobs:
   core:
     runs-on: ubuntu-24.04
@@ -16,6 +17,65 @@ jobs:
           unzip -q verus.zip
           rustup toolchain install 1.100.0 --profile minimal
           cd ltxp_core && PATH="$PWD/../verus-x86-linux:$PATH" cargo-verus verus focus
+  linux-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh test/versions.sh
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo build --release --locked
+      - name: run dirs and their cleanup
+        run: cargo test --release --locked -p ltxp -- --test-threads=1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ltxp-linux
+          path: |
+            target/release/ltxp
+            target/release/libltxpfork.so
+  behavior:
+    needs: linux-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: regressions 1, run: node test/regressions.mjs 1/4 }
+          - { name: regressions 2, run: node test/regressions.mjs 2/4 }
+          - { name: regressions 3, run: node test/regressions.mjs 3/4 }
+          - { name: regressions 4, run: node test/regressions.mjs 4/4 }
+          - { name: viewer, run: node test/reconnect.mjs && node test/typing_view.mjs && node test/links.mjs }
+          - { name: clicks and cursor, run: node test/e2e.mjs && LTXP_E2E_MATH=1 node test/e2e.mjs test/math/main.tex }
+          - { name: oldest Neovim, nvim: v0.9.5/nvim-linux64, run: node test/regressions.mjs nvimSecondPaper nvimSharedFolder && node test/e2e.mjs }
+          - { name: VS Code, run: (cd editors/vscode && npm ci) && cd test/vscode && npm ci && xvfb-run -a node run.cjs }
+          - { name: Emacs 30, run: node test/emacs/run.mjs }
+          - { name: Emacs 29, run: EMACS_VERSION=29 node test/emacs/run.mjs }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LTXP_CHROME: /usr/bin/google-chrome
+      LTXP_TEST_LOG: "1"
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: ltxp-linux, path: target/release }
+      - run: chmod +x target/release/ltxp
+      - name: install TeX and pdftotext
+        run: |
+          sudo apt-get update -qq
+          # building TeX's formats sometimes hangs
+          for try in 1 2 3; do
+            sudo timeout -k 10 300 apt-get install -y -qq --no-install-recommends latexmk poppler-utils texlive-latex-extra texlive-luatex texlive-fonts-recommended && exit
+            sudo pkill -KILL fmtutil || true
+            sudo timeout -k 10 300 dpkg --configure -a || true
+          done
+          exit 1
+      - name: install Neovim
+        run: |
+          curl -fsSL "https://github.com/neovim/neovim/releases/download/${{ matrix.nvim || 'v0.11.5/nvim-linux-x86_64' }}.tar.gz" | sudo tar xz -C /opt
+          echo "$(echo /opt/nvim-*/bin)" >> "$GITHUB_PATH"
+      - run: cd test && npm ci
+      - run: ${{ matrix.run }}
   macos:
     runs-on: macos-latest
     steps:
@@ -53,6 +113,8 @@ jobs:
           name: equivalence-dirs
           path: eq
   macos-install:
+    # it installs the release before this one, whose faults must not block their fix
+    if: github.ref_type != 'tag'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

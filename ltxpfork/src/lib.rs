@@ -325,6 +325,7 @@ fn running(child: c_int) -> bool {
     child > 0 && unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) == 0 }
 }
 
+#[expect(clippy::disallowed_methods, reason = "`running` has just seen this child not yet waited for")]
 fn cancel(child: c_int) {
     if running(child) {
         unsafe {

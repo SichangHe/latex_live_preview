@@ -1,6 +1,6 @@
 /** The view must stay at text being typed, though it is not in the PDF yet and its words also
  * occur on another page; and text the PDF shows must not vanish while more is typed. Usage: node test/typing_view.mjs; `LTXP_CHROME`, `LTXP_BIN` as in e2e.mjs.
- * Prints each failure; takes about 10 s. */
+ * Prints each failure; takes about 20 s. */
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
+import { BIN, CHROME } from "./bin.mjs";
 
 const TYPED = " Ana is typing this sentence.";
 const BODY = "The quick brown fox jumps over a lazy dog near the quiet river bank.";
@@ -35,13 +36,14 @@ ${elsewhere}
 };
 
 /** Runs `test(page, send, uri)` with `source` open in ltxp and up to date in a browser. */
-async function withPreview(browser, source, env, test) {
+async function withPreview(browser, source, env, test, prepare = () => {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ltxp-typing-")));
   const file = path.join(dir, "main.tex");
   fs.writeFileSync(file, source);
-  const server = spawn(process.env.LTXP_BIN ?? path.resolve(import.meta.dirname, "../target/release/ltxp"), [], { env: { ...process.env, ...env } });
+  const server = spawn(BIN, [], { env: { ...process.env, ...env } });
   const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
   try {
+    await prepare(page);
     server.stdin.on("error", () => {}); // its exit is reported below
     const send = (msg) => {
       const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...msg }));
@@ -112,6 +114,71 @@ const viewStays = (browser, source) =>
     return seen ? null : "the cursor's mark is not in view";
   });
 
+/** Served as pdf.js: while `holdPage` is a page number, reading that page's text, other than to
+ * draw it, takes until its PDF is replaced and then fails, as it can on a slow machine. */
+const HOLDING_PDFJS = `
+import * as real from "/pdf.mjs?real";
+export * from "/pdf.mjs?real";
+window.nHeld = 0;
+window.nReleased = 0;
+export function getDocument(options) {
+  return { promise: real.getDocument(options).promise.then((doc) => {
+    const held = [];
+    const getPage = doc.getPage.bind(doc);
+    const destroy = doc.destroy.bind(doc);
+    doc.getPage = async (i) => {
+      const page = await getPage(i);
+      const drawing = new Error().stack.includes("renderPage");
+      return drawing || i !== window.holdPage ? page : { getTextContent: () => new Promise((_, fail) => { held.push(fail); window.nHeld++; }) };
+    };
+    doc.destroy = () => {
+      for (const fail of held) fail(new Error("PDF replaced"));
+      window.nReleased += held.length;
+      return destroy();
+    };
+    return doc;
+  }) };
+}`;
+
+/** A PDF replaced while the viewer reads it must not put the cursor's mark on another page. */
+const markStays = (browser) => {
+  const source = CASES["text with SyncTeX records"];
+  const lines = source.split("\n");
+  return withPreview(browser, source, {}, async (page, send, uri) => {
+    const line = lines.indexOf(BODY);
+    const cursor = (character) => send({ method: "ltxp/cursor", params: { textDocument: { uri }, position: { line, character } } });
+    insert(send, uri, 2, { line, character: BODY.length }, TYPED);
+    cursor(BODY.length + TYPED.length);
+    const page2Has = (word) => page.waitForFunction((w) => {
+      const el = document.querySelector('[data-page="2"]');
+      return el.querySelector(".marker.caret") && el.querySelector(".textLayer").textContent.includes(w);
+    }, word, { timeout: 20000 });
+    await page2Has("Ana");
+    await upToDate(page);
+    await new Promise((r) => setTimeout(r, 1000));
+    // someone else writes below on the same page, which redraws it and places the mark again
+    await page.evaluate(() => {
+      window.holdPage = 2;
+      window.elsewhere = new Set();
+      new MutationObserver(() => {
+        for (const m of document.querySelectorAll(".marker")) if (m.closest(".page").dataset.page !== "2") elsewhere.add(m.closest(".page").dataset.page);
+      }).observe(document.getElementById("pages"), { childList: true, subtree: true });
+    });
+    insert(send, uri, 3, { line: line + 1, character: 0 }, "\nBelow.\n");
+    await page.waitForFunction(() => nHeld > 0 && document.querySelector('[data-page="2"] .textLayer').textContent.includes("Below"), null, { timeout: 20000 });
+    await upToDate(page);
+    await new Promise((r) => setTimeout(r, 1000));
+    // an edit on the last page replaces the PDF without redrawing this one
+    await page.evaluate(() => (window.holdPage = 0));
+    insert(send, uri, 4, { line: lines.length - 2 + 2, character: 0 }, "z");
+    await page.waitForFunction(() => nReleased === nHeld, null, { timeout: 20000 });
+    await upToDate(page);
+    await new Promise((r) => setTimeout(r, 1000));
+    const wrong = await page.evaluate(() => [...elsewhere].join());
+    return wrong ? `the cursor's mark went to page ${wrong}` : null;
+  }, (page) => page.route("**/pdf.mjs", (route) => route.fulfill({ contentType: "text/javascript", body: HOLDING_PDFJS })));
+};
+
 /** Two people type at once, on pages 41 and 60: the first partial PDF after an edit on page 41
  * ends before page 60, which must still show the edits it had. */
 const textStays = (browser) => {
@@ -142,10 +209,10 @@ const textStays = (browser) => {
   });
 };
 
-const browser = await chromium.launch({ executablePath: process.env.LTXP_CHROME });
+const browser = await chromium.launch({ executablePath: CHROME });
 try {
   const tests = Object.entries(CASES).map(([name, source]) => [name, () => viewStays(browser, source)]);
-  for (const [name, test] of [...tests, ["two people typing", () => textStays(browser)]]) {
+  for (const [name, test] of [...tests, ["a PDF replaced while it is read", () => markStays(browser)], ["two people typing", () => textStays(browser)]]) {
     const problem = await test().catch((e) => e.message);
     if (problem) {
       console.log(`FAIL ${name}: ${problem}`);

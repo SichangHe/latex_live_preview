@@ -26,6 +26,7 @@ fn private(path: &Path) -> bool {
     })
 }
 
+#[expect(clippy::disallowed_methods, reason = "holds its lock and has compared its identity")]
 fn collect_abandoned(base: &Path) -> io::Result<()> {
     for entry in fs::read_dir(base)?.flatten() {
         let dir = entry.path();

@@ -439,14 +439,17 @@ function onMessage(e) {
   else if (msg.type === "errors") showErrors(msg);
 }
 
+let es = null;
 function reloadInPlace() {
+  // Until it is gone, this page would load the new PDFs and use up the position saved for them.
+  es.close();
   history.replaceState({ userZoom, position: here() }, "");
   location.reload();
 }
 
 let connectedOnce = false;
 function connect() {
-  const es = new EventSource("/events");
+  es = new EventSource("/events");
   es.onmessage = onMessage;
   es.onopen = () => {
     // A restarted server reuses generation numbers and PDF URLs.

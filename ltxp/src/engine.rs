@@ -276,6 +276,7 @@ impl Engine {
                 .collect();
         }
         // SAFETY: signal 0 only asks whether the process exists
+        #[expect(clippy::disallowed_methods, reason = "signal 0; only ESRCH counts")]
         let gone = |pid| {
             let failed = unsafe { libc::kill(pid, 0) } != 0;
             failed
@@ -334,7 +335,10 @@ impl Engine {
     fn kill_run(&self, pid: i32) {
         let group = self.run.group();
         if pid > 1 && pid != group && unsafe { libc::getpgid(pid) } == group {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            #[expect(clippy::disallowed_methods, reason = "the PID is in this engine's own group")]
+            unsafe {
+                libc::kill(pid, libc::SIGKILL)
+            };
         }
     }
 
