@@ -1,4 +1,3 @@
-// 🧑 "Also need simple ways to fully uninstall itself, perhaps a ltxp command"
 //! `ltxp uninstall`: removes everything `install.sh` installed or edited, as recorded in its
 //! manifest, after showing the list and asking once.
 use std::io::{BufRead, IsTerminal, Write};

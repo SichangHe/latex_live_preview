@@ -247,7 +247,7 @@ impl Engine {
         }
     }
 
-    // 🧑 "This also needs to work for very long documents. So you need incremental change support."
+    // Long documents must stay fast: only what follows a change is compiled again.
     /// Recompiles after `file` changed from 1-based `line` on.
     pub fn edit(&mut self, file: &Path, line: usize) {
         let a = self.sched.edit(&file.to_path_buf(), line);

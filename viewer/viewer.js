@@ -120,7 +120,6 @@ async function load(msg) {
   statusEl.textContent = `gen ${msg.gen} ${msg.kind}`;
 }
 
-// 🧑 "We need a way to skip backwards, in the PDF."
 /** Places the preview has jumped away from, and back to (browser-style), as page-relative
  * positions so they survive relayouts: `{page, frac}` with `frac` the share of that page
  * above the window's top. */
@@ -208,7 +207,7 @@ function onClick(ev) {
   const span = caret?.offsetNode?.parentElement?.closest(".textLayer span");
   let k = span && el.contains(span) ? spans.indexOf(span) : -1;
   let off = k >= 0 ? caret.offset : 0;
-  // 🧑 "if you cannot find where a thing is, you look forward and backward to find things you can indeed map back"
+  // A spot that has no match of its own maps through the nearest text before or after it.
   // Between glyphs (gaps around formulas, figures): use the nearest text on the same line.
   if (k < 0) {
     let best = Infinity;

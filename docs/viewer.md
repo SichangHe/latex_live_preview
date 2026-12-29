@@ -23,7 +23,7 @@ redraw bookkeeping (`ltxp_core/src/viewer.rs`, via WASM)
 - a drawn page needs a redraw iff some generation between the one it shows and its source changed a page at or before it (`differs`, Verus-verified against that definition)
     - exact whatever order PDFs finish loading in; the old JS kept only the newest message's first changed page and left pages stale when an older PDF finished loading after a newer one
 
-links (`viewer/links.js`; 🧑 "Can we resolve hyperlinks in the viewer? a popup preview of linked-to place like Sioyek does may also be nice")
+links (`viewer/links.js`): links in the PDF work, and hovering one shows the place it leads to
 - each drawn page gets a link layer from pdf.js annotations (hyperref links): internal links jump within the preview and flash the target; hovering one 250 ms shows a popup rendering of the target's region; web links open in a new tab
 - targets are resolved against the PDF currently backing the page, since an unchanged page outlives the PDF it was drawn from
 - clicks on links do not jump the editor
@@ -31,9 +31,9 @@ links (`viewer/links.js`; 🧑 "Can we resolve hyperlinks in the viewer? a popup
 
 clicks map through the page's current source PDF when the page needs no redraw, since the PDF it was drawn from may be cleaned up already (run dirs are GC'd after ~10 s)
 
-history (🧑 "We need a way to skip backwards, in the PDF.")
+history: one can go back to where one was before a jump
 - link jumps and cursor-sync scrolls of more than a screen record the place left, as (page, fraction of the page); back: Alt+Left, Backspace, `[`, mouse back button; forward: Alt+Right, `]`, mouse forward button
 
-link popups show the whole target page, scrollable; when the target line is a float caption ("Table 3", "Figure 2."), it is placed near the popup's bottom so the float above it shows (🧑 "For the table, maybe we should intelligently, look upwards instead.")
+link popups show the whole target page, scrollable; when the target line is a float caption ("Table 3", "Figure 2."), it is placed near the popup's bottom so the float above it shows
 
 opening at the cursor: the server keeps the last `ltxp/cursor` and reveals it when a viewer connects and on the first done PDF; the editor plugins send the cursor when the preview starts; the viewer replays a reveal that arrived before its first PDF loaded

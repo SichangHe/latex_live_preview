@@ -36,17 +36,17 @@ confidence (since v0.0.9)
 - a marker is placed again after its page redraws (edits trigger redraws)
 - tests: `LTXP_E2E_UNIQUE=1 LTXP_E2E_ROOT=DIR node test/e2e.mjs FILE` runs click/cursor checks on a real paper, using words unique in its source and PDF
 
-nothing matches at the spot (🧑 "if you cannot find where a thing is, you look forward and backward to find things you can indeed map back")
+nothing matches at the spot (math, symbols, figures): the nearest text before or after it that does match gives the place
 - math, symbols and figures render glyphs whose letters differ from the source's
 - `anchored_split` (`ltxp_core/src/text.rs`): if the exact match is too weak, skip letters off the end of `before` or the start of `after` (fewest first, up to 60) until that side alone matches ≥ 12 letters within ~3 lines (250 letters) of where SyncTeX points; the spot is then the end of the text before, or the start of the text after
 - context is 80 letters each side, so enough remains after skipping a formula
 - clicks between glyphs (gaps around formulas) use the nearest text span on the same line
 - `test/math`, `LTXP_E2E_MATH=1 node test/e2e.mjs test/math/main.tex`: cursor in a formula → caret within or next to it 28/30 (was 19/30, plus 11 SyncTeX-box fallbacks); click on a formula → editor lands in it 29/30
 
-macros (🧑 "Is it also possible that you can resolve macros? Or just ignore them")
+macros: those without arguments are expanded, the others ignored
 - `collect_macros`: argument-free `\newcommand`/`\renewcommand`/`\providecommand`/`\def` text macros from all project inputs, refreshed on each done PDF; a use counts as its expansion's letters (nested up to 8 deep)
 - macros with arguments, or undefined ones: name ignored, arguments kept; what still mismatches falls to the anchoring above
 
-wrong file from SyncTeX: at boundaries between macro arguments (e.g. `\shagentdel{...}\shagentadd{...}`) SyncTeX can name an unrelated file; clicks also query points 30 and 80 pt to each side on the same line, and keep the candidate (file, line) whose source best matches the clicked letters
+wrong file from SyncTeX: at boundaries between macro arguments (e.g. `\removed{...}\added{...}`) SyncTeX can name an unrelated file; clicks also query points 30 and 80 pt to each side on the same line, and keep the candidate (file, line) whose source best matches the clicked letters
 
 SyncTeX into the TeX distribution: on some documents (e.g. ones loading TikZ fadings) SyncTeX maps whole pages to package code such as `pgflibraryfadings.code.tex`, even in a plain lualatex build. Clicks ignore answers in distribution files (`is_system_file`) and, if no project file is left, search the clicked letters across the project inputs; cursor sync without a SyncTeX record lets the viewer search all pages by letters.

@@ -51,13 +51,13 @@ pub fn rendered_letters(text: &str) -> (Vec<char>, Vec<usize>) {
     (chars, idx)
 }
 
-/// Argument-free user macros and their bodies, e.g. `sysname` → `UISplit`.
+/// Argument-free user macros and their bodies, e.g. `sysname` → `OurSystem`.
 pub type Macros = std::collections::HashMap<String, String>;
 
 /// Most nested macro expansions followed when computing letters.
 const MAX_EXPAND_DEPTH: usize = 8;
 
-// 🧑 "Is it also possible that you can resolve macros? Or just ignore them"
+// Text that a macro without arguments prints must be found; other macros are ignored.
 /// Collects argument-free text macros defined in `text` with `\newcommand`, `\renewcommand`,
 /// `\providecommand` (and starred forms) or `\def`, into `out`. Definitions with parameters
 /// are left out, so their uses are ignored instead.
